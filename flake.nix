@@ -28,7 +28,7 @@
         # The app (rune-app/), built with Rust from rust-toolchain.toml and linked with mold.
         sone = pkgs.callPackage ./rune-app/package.nix {
           src = ./.;
-          inherit craneLib;
+          inherit craneLib rustToolchain;
         };
         default = self.packages.${system}.sone;
       };

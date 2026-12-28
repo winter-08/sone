@@ -3,6 +3,7 @@
 {
   lib,
   craneLib,
+  rustToolchain,
   makeBinaryWrapper,
   copyDesktopItems,
   makeDesktopItem,
@@ -136,6 +137,16 @@ craneLib.buildPackage (common // {
       mimeTypes = [ "x-scheme-handler/tidal" ];
     })
   ];
+
+  passthru = {
+    inherit cargoArtifacts rustToolchain;
+    inherit (common) cargoVendorDir;
+    buildCache = [
+      cargoArtifacts
+      common.cargoVendorDir
+      rustToolchain
+    ];
+  };
 
   meta = {
     description = "SONE (TIDAL client) with a native Rune UI";
