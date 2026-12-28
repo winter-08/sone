@@ -562,15 +562,20 @@ pub async fn set_proxy_settings(
     outcome
 }
 
-pub async fn inhibit_idle(
+/// Applies what the frontend wants held: `sleep` keeps the computer awake,
+/// `screen` keeps the display on. `seq` orders calls that land out of order.
+pub async fn set_idle_inhibit(
     state: State<'_, AppState>,
+    sleep: bool,
+    screen: bool,
+    seq: u64,
 ) -> Result<(), SoneError> {
-    state.idle_inhibitor.lock().await.inhibit().await;
-    Ok(())
-}
-
-pub async fn uninhibit_idle(state: State<'_, AppState>) -> Result<(), SoneError> {
-    state.idle_inhibitor.lock().await.uninhibit().await;
+    state
+        .idle_inhibitor
+        .lock()
+        .await
+        .set(seq, sleep, screen)
+        .await;
     Ok(())
 }
 

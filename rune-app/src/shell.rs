@@ -567,8 +567,12 @@ pub fn on_open_url(_: &mut App, url: &str, _: &mut Tx) {
 
 // ------------------------------------------------------------------ the poll's part
 
-/// The full-screen player keeps the screen awake (React MaximizedPlayer's inhibit_idle).
-static INHIBITED: AtomicBool = AtomicBool::new(false);
+/// Keep the computer awake while playing; keep the screen awake only while playing
+/// fullscreen or a video (React useIdleInhibit).
+static FULL_OPEN: AtomicBool = AtomicBool::new(false);
+static INHIBIT_SLEEP: AtomicBool = AtomicBool::new(false);
+static INHIBIT_SCREEN: AtomicBool = AtomicBool::new(false);
+static INHIBIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Called by the main window's poll.
 pub fn tick(s: &mut App) {
@@ -580,14 +584,20 @@ pub fn tick(s: &mut App) {
         PLACED_AT.set(Some(Instant::now()));
         note_placement();
     }
-    let want = s.nav.full.open;
-    if want != INHIBITED.load(Ordering::Relaxed) {
-        INHIBITED.store(want, Ordering::Relaxed);
-        crate::mini::hide_for_full(want);
+    let full = s.nav.full.open;
+    if full != FULL_OPEN.load(Ordering::Relaxed) {
+        FULL_OPEN.store(full, Ordering::Relaxed);
+        crate::mini::hide_for_full(full);
+    }
+    let sleep = s.ctl.playing;
+    let screen = s.ctl.playing && (full || s.ctl.video_open);
+    if sleep != INHIBIT_SLEEP.load(Ordering::Relaxed) || screen != INHIBIT_SCREEN.load(Ordering::Relaxed) {
+        INHIBIT_SLEEP.store(sleep, Ordering::Relaxed);
+        INHIBIT_SCREEN.store(screen, Ordering::Relaxed);
+        let seq = INHIBIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         sone_core::host::async_runtime::spawn(async move {
             let st = crate::host().state::<AppState>();
-            let mut inhibitor = st.idle_inhibitor.lock().await;
-            if want { inhibitor.inhibit().await } else { inhibitor.uninhibit().await }
+            let _ = sone_core::commands::utility::set_idle_inhibit(st, sleep, screen, seq).await;
         });
     }
 }

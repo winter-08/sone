@@ -1,8 +1,8 @@
-//! Cross-display-server idle/screen-blanking inhibition.
+//! Keeps the computer awake (sleep lock) and the screen on (screen lock), each
+//! held separately.
 //!
-//! Probes the active display server and runs every applicable layer additively:
-//! X11 native (screensaver+DPMS), D-Bus (ScreenSaver/GNOME/login1), and the XDG
-//! portal as a last-resort fallback.
+//! Screen: every applicable layer additively — X11 native (screensaver+DPMS),
+//! D-Bus (ScreenSaver/GNOME), and the XDG portal as a last-resort fallback.
 
 mod dbus;
 mod x11;
@@ -35,8 +35,27 @@ impl DisplayServer {
     }
 }
 
+/// Drops calls that finish after a newer one (the frontend sends one per state
+/// change, and they can land out of order).
+#[derive(Default)]
+struct LatestOnly(u64);
+
+impl LatestOnly {
+    fn accept(&mut self, seq: u64) -> bool {
+        if seq <= self.0 {
+            return false;
+        }
+        self.0 = seq;
+        true
+    }
+}
+
+/// Two independent locks: `sleep` keeps the computer from suspending, `screen`
+/// keeps the display from blanking or locking.
 pub struct IdleInhibitor {
-    active: bool,
+    latest: LatestOnly,
+    sleep: bool,
+    screen: bool,
     dbus: dbus::DbusInhibitor,
     x11: Option<x11::X11Inhibitor>,
 }
@@ -44,66 +63,94 @@ pub struct IdleInhibitor {
 impl IdleInhibitor {
     pub fn new() -> Self {
         Self {
-            active: false,
+            latest: LatestOnly::default(),
+            sleep: false,
+            screen: false,
             dbus: dbus::DbusInhibitor::new(),
             x11: None,
         }
     }
 
-    /// Inhibit screen blanking + system sleep. Runs every applicable layer for
-    /// the detected display server — no short-circuit. The compositor's own
-    /// idle-inhibit protocol is not one of them: it needs the window's surface,
-    /// which the app does not hand over.
-    pub async fn inhibit(&mut self) {
-        if self.active {
+    pub async fn set(&mut self, seq: u64, sleep: bool, screen: bool) {
+        if !self.latest.accept(seq) {
             return;
         }
-        self.active = true;
+        self.set_sleep(sleep).await;
+        if screen {
+            self.hold_screen().await;
+        } else {
+            self.release_screen().await;
+        }
+    }
+
+    async fn set_sleep(&mut self, on: bool) {
+        if on == self.sleep {
+            return;
+        }
+        self.sleep = on;
+        if on {
+            self.dbus.hold_sleep().await;
+        } else {
+            self.dbus.release_sleep().await;
+        }
+    }
+
+    /// Runs every applicable layer for the detected display server — no
+    /// short-circuit. The compositor's own idle-inhibit protocol is not one
+    /// of them: it needs the window's surface, which the app does not hand over.
+    async fn hold_screen(&mut self) {
+        if self.screen {
+            return;
+        }
+        self.screen = true;
 
         let server = DisplayServer::detect();
-        log::info!("idle inhibit requested (display server: {server:?})");
+        log::info!("screen inhibit requested (display server: {server:?})");
 
-        // Layer 1: display-server native.
         if server == DisplayServer::X11 {
             self.x11 = x11::X11Inhibitor::start();
         }
 
-        // Layer 2: D-Bus session (KDE/GNOME screen-off) — always attempt; harmless
-        // where unsupported. Returns whether a screen-keeping inhibition landed.
-        let dbus_screen = self.dbus.inhibit_screen().await;
+        let dbus_screen = self.dbus.hold_screen().await;
 
-        // Layer 3: D-Bus system suspend (logind) — always attempt.
-        self.dbus.inhibit_sleep().await;
-
-        // Layer 4: portal fallback — only if NOTHING screen-keeping succeeded.
         let native_screen = self.x11.is_some();
         if !native_screen && !dbus_screen {
             log::warn!("no native/D-Bus screen inhibition succeeded; trying portal");
-            self.dbus.inhibit_portal().await;
+            self.dbus.hold_screen_portal().await;
         }
     }
 
-    pub async fn uninhibit(&mut self) {
-        if !self.active {
+    async fn release_screen(&mut self) {
+        if !self.screen {
             return;
         }
-        self.active = false;
-
+        self.screen = false;
         if let Some(mut x) = self.x11.take() {
             x.stop();
         }
-        self.dbus.release().await;
-        log::info!("idle inhibit released");
+        self.dbus.release_screen().await;
+        log::info!("screen inhibit released");
+    }
+
+    /// Releases both (logout, exit).
+    pub async fn uninhibit(&mut self) {
+        self.set_sleep(false).await;
+        self.release_screen().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayServer;
+    use super::{DisplayServer, LatestOnly};
 
     #[test]
     fn wayland_wins_when_both_set() {
         assert_eq!(DisplayServer::detect_from(true, true), DisplayServer::Wayland);
+    }
+
+    #[test]
+    fn wayland_alone() {
+        assert_eq!(DisplayServer::detect_from(true, false), DisplayServer::Wayland);
     }
 
     #[test]
@@ -112,12 +159,16 @@ mod tests {
     }
 
     #[test]
-    fn wayland_when_only_wayland_set() {
-        assert_eq!(DisplayServer::detect_from(true, false), DisplayServer::Wayland);
+    fn unknown_when_neither_set() {
+        assert_eq!(DisplayServer::detect_from(false, false), DisplayServer::Unknown);
     }
 
     #[test]
-    fn unknown_when_neither_set() {
-        assert_eq!(DisplayServer::detect_from(false, false), DisplayServer::Unknown);
+    fn only_newer_calls_are_applied() {
+        let mut l = LatestOnly::default();
+        assert!(l.accept(5));
+        assert!(!l.accept(5));
+        assert!(!l.accept(3));
+        assert!(l.accept(6));
     }
 }
