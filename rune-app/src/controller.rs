@@ -862,6 +862,8 @@ struct Player {
     qitems: (Vec<String>, Vec<QItem>),
     /// usePlaySource's latestRequest: a newer source request supersedes one still loading.
     source_req: u64,
+    /// Where Play picks the current track back up after a stream error stopped it.
+    resume_point: Option<(u64, f64)>,
 }
 
 impl Player {
@@ -913,6 +915,7 @@ impl Player {
             video_quality: "HIGH".into(),
             qitems: Default::default(),
             source_req: 0,
+            resume_point: None,
         }
     }
 
@@ -1286,10 +1289,11 @@ impl Player {
             }
             Cmd::RemoveAt(i) => self.remove_from_queue(i),
             Cmd::ClearQueue => self.clear_queue(),
-            // Both modes turn gapless off and on, and the backend drops an armed track when
-            // exclusive turns on: re-arm at once (React's mode subscriptions, no debounce).
+            // Mode and setting changes can drop the backend's armed next track; forget our
+            // cached slot too and re-arm at once.
             Cmd::SetBitPerfect(on) => {
                 self.set_bit_perfect(on).await;
+                self.pending_next = None;
                 self.gapless_refresh().await;
             }
             Cmd::SetExclusive(on) => {
@@ -1298,6 +1302,7 @@ impl Player {
                     if !on && self.bit_perfect {
                         self.set_bit_perfect(false).await;
                     }
+                    self.pending_next = None;
                     self.gapless_refresh().await;
                 }
             }
@@ -1344,6 +1349,7 @@ impl Player {
             Cmd::SetGapless(on) => {
                 if utility::set_gapless(self.state(), on).is_ok() {
                     self.gapless_setting = on;
+                    self.pending_next = None;
                     self.gapless_refresh().await;
                 }
             }
@@ -1503,6 +1509,7 @@ impl Player {
             }
             "mpris:stop" => {
                 self.resume_seq_gen = None;
+                self.resume_point = None;
                 crate::video::close();
                 let _ = playback::stop_track(self.state()).await;
                 self.pending_next = None;
@@ -1561,6 +1568,7 @@ impl Player {
             }
             // §3
             "track-finished" => {
+                self.resume_point = None;
                 self.stream_info = None;
                 self.play_next(false, false).await;
             }
@@ -1568,13 +1576,31 @@ impl Player {
             "audio-error" => {
                 self.playing = false;
                 let kind = p["kind"].as_str().unwrap_or("");
+                let cause = p["cause"].as_str().unwrap_or("");
                 if matches!(kind, "device_disconnected" | "playback_error") {
                     self.stream_info = None;
                 }
+                if let (Some(at), Some(cur)) = (p["position"].as_f64(), self.current.as_ref()) {
+                    self.resume_point = Some((tid(cur), at));
+                    self.notify_seek(at);
+                    let _ = scrobble::notify_track_paused(self.state()).await;
+                }
+                let raw_msg = p["message"].as_str().filter(|m| !m.is_empty());
                 let msg = if kind == "device_busy" {
                     "Audio device is busy — close other apps using it".to_string()
+                } else if kind == "playback_error" && matches!(cause, "network" | "ended_early") {
+                    if utility::get_proxy_settings(self.state()).enabled {
+                        "Playback stopped — check your proxy settings".to_string()
+                    } else {
+                        "Playback stopped — the stream was interrupted".to_string()
+                    }
+                } else if kind == "playback_error"
+                    && cause == "other"
+                    && raw_msg.is_none_or(|m| m.starts_with("Internal data stream error"))
+                {
+                    "Playback stopped — this track couldn't be played".to_string()
                 } else {
-                    match p["message"].as_str().filter(|m| !m.is_empty()) {
+                    match raw_msg {
                         Some(m) if m.chars().count() > 80 => m.chars().take(80).collect::<String>() + "…",
                         Some(m) => m.to_string(),
                         None => "Playback error".into(),
@@ -1648,20 +1674,24 @@ impl Player {
     /// startVideoSession does), or a track through play_tidal_track (closing any video, the
     /// React mutual exclusion in playTrack).
     async fn invoke_play(&mut self, t: &Value) -> Result<Value, SoneError> {
+        self.invoke_play_at(t, None).await
+    }
+
+    async fn invoke_play_at(&mut self, t: &Value, start_secs: Option<f32>) -> Result<Value, SoneError> {
         if is_video(t) {
             let _ = playback::stop_track(self.state()).await;
             self.pending_next = None;
             // Every video start is at High (startVideoSession's default), whichever path
             // started it: a play, Previous, a resume or a repeat.
             self.video_quality = "HIGH".into();
-            self.start_video(tid(t), 0.0).await?;
+            self.start_video(tid(t), start_secs.unwrap_or(0.0) as f64).await?;
             self.fill_video_meta(t);
             return Ok(Value::Null);
         }
         if crate::video::is_open() {
             crate::video::close();
         }
-        self.invoke_play_track(tid(t)).await
+        self.invoke_play_track(tid(t), start_secs).await
     }
 
     /// The video's own metadata (startVideoSession's get_video_metadata), for what the queue
@@ -1693,11 +1723,11 @@ impl Player {
     }
 
     /// play_tidal_track with the device_busy retry (UPA:198-219).
-    async fn invoke_play_track(&mut self, id: u64) -> Result<Value, SoneError> {
+    async fn invoke_play_track(&mut self, id: u64, start_secs: Option<f32>) -> Result<Value, SoneError> {
         let h = self.h.clone();
         let mut attempt = 0;
         loop {
-            match playback::play_tidal_track(h.state::<AppState>(), id, self.use_track_gain).await {
+            match playback::play_tidal_track(h.state::<AppState>(), id, self.use_track_gain, start_secs).await {
                 Ok(info) => {
                     // Starting a track drops the backend's armed next track (§3.3 note):
                     // forget ours too, so the following boundary re-arms.
@@ -1731,7 +1761,15 @@ impl Player {
         }
         self.last_play_invoke = Some(Instant::now());
         self.resume_seq_gen = None;
+        self.resume_point = None;
         self.user_paused = false;
+        // The playing track may end while this one's stream is looked up; joining the armed one
+        // then would leave its title over this track. Disarm before setting the title.
+        let exclusive_output = self.exclusive || self.bit_perfect;
+        if exclusive_output {
+            self.pending_next = None;
+            let _ = playback::clear_next_track(self.state());
+        }
         self.generation += 1;
         let pgen = self.generation;
         let n = normalize(track);
@@ -1765,6 +1803,11 @@ impl Player {
             Err(e) => {
                 self.set_current(prev_current);
                 self.history = prev_history;
+                // The old track may play on, and the backend dropped its next one.
+                if exclusive_output {
+                    self.pending_next = None;
+                    self.gapless_refresh().await;
+                }
                 self.playing = false;
                 self.mark_loading(false);
                 let f = classify(&e);
@@ -2209,6 +2252,7 @@ impl Player {
         self.gapless_failed = None;
         self.autoplay_ids.clear();
         self.fail_count = 0;
+        self.resume_point = None;
         self.login_seq += 1;
         self.login = Login::Idle;
         self.login_creds = None;
@@ -2260,6 +2304,8 @@ impl Player {
                             self.stream_info = Some(info);
                             self.playing = true;
                             self.notify_seek(0.0);
+                            self.pending_next = None;
+                            self.gapless_refresh().await;
                             self.notify_started(&cur, false).await;
                         }
                         Err(e) => {
@@ -2277,6 +2323,7 @@ impl Player {
                 }
             }
             let _ = playback::stop_track(self.state()).await;
+            self.resume_point = None;
             self.pending_next = None;
             if explicit {
                 self.fail_count = 0;
@@ -2427,7 +2474,7 @@ impl Player {
         let Some(cur) = self.current.clone() else { return false };
         let Some(mix) = cur["mixes"]["TRACK_MIX"].as_str().filter(|m| !m.is_empty()).map(str::to_string) else { return false };
         let h = self.h.clone();
-        let items = match sone_core::commands::pages::get_mix_items(h.state::<AppState>(), mix).await {
+        let items = match sone_core::commands::pages::get_mix_items(h.state::<AppState>(), h.clone(), mix).await {
             Ok(m) => serde_json::to_value(m).unwrap_or(Value::Null),
             Err(e) => {
                 match classify(&e) {
@@ -2464,11 +2511,12 @@ impl Player {
 
     /// track-advanced (§3.4): the audio thread already switched; reconcile.
     async fn on_track_advanced(&mut self, p: &Value) {
+        self.resume_point = None;
         let track_id = p["trackId"].as_u64().unwrap_or(0);
         let qid = p["qid"].as_str().unwrap_or("").to_string();
         let pending = self.pending_next.take();
-        if let Some(i) = self.manual.iter().position(|t| qid_of(t) == qid) {
-            self.manual.remove(i);
+        let from_manual = if let Some(i) = self.manual.iter().position(|t| qid_of(t) == qid) {
+            Some(self.manual.remove(i))
         } else {
             let i = self.queue.iter().position(|t| qid_of(t) == qid).or_else(|| self.queue.iter().position(|t| tid(t) == track_id));
             if let Some(i) = i {
@@ -2478,6 +2526,21 @@ impl Player {
                 }
             }
             self.autoplay_ids.remove(&track_id);
+            None
+        };
+        // Update "Playing from" sources as play_next does (fix b8e2a116): a manual track
+        // brings its own source and stashes the collection; a context track restores it.
+        if let Some(ref manual_item) = from_manual {
+            if let Some(src) = manual_item.get("_source").filter(|s| !s.is_null()).cloned() {
+                if self.context_source.is_none() {
+                    self.context_source = self.playback_source.clone();
+                }
+                let mut s = src;
+                s["tracks"] = json!([]);
+                self.playback_source = Some(s);
+            }
+        } else if let Some(cs) = self.context_source.take() {
+            self.playback_source = Some(cs);
         }
         let (track, info) = match pending {
             Some(pn) if pn.track_id == track_id => (pn.track, pn.info),
@@ -2524,6 +2587,7 @@ impl Player {
             }
             self.fail_count = 0;
             let _ = playback::stop_track(self.state()).await;
+            self.resume_point = None;
             self.pending_next = None;
             if !self.history.is_empty() {
                 let snapshot = (self.current.clone(), self.queue.clone(), self.original.clone(), self.manual.clone(), self.playback_source.clone(), self.context_source.clone(), self.history.clone());
@@ -2679,10 +2743,17 @@ impl Player {
         let finished = is_video(&cur) || playback::is_track_finished(self.state()).await.unwrap_or(true);
         let res = if finished {
             self.mark_loading(true);
-            match self.invoke_play(&cur).await {
+            let dur = duration(&cur) as f64;
+            let resume_at = self.resume_point.and_then(|(id, secs)| {
+                (id == tid(&cur) && secs > 1.0 && (dur <= 0.0 || secs < dur - 2.0)).then_some(secs)
+            });
+            self.resume_point = None;
+            match self.invoke_play_at(&cur, resume_at.map(|s| s as f32)).await {
                 Ok(info) => {
                     self.stream_info = Some(info);
-                    self.notify_seek(0.0);
+                    self.notify_seek(resume_at.unwrap_or(0.0));
+                    self.pending_next = None;
+                    self.gapless_refresh().await;
                     self.notify_started(&cur, true).await;
                     Ok(())
                 }
@@ -2717,6 +2788,12 @@ impl Player {
             return;
         }
         if playback::seek_track(self.state(), secs as f32).await.is_ok() {
+            self.notify_seek(secs);
+        } else if let Some(cur) = self.current.as_ref()
+            && self.resume_point.is_some_and(|(id, _)| id == tid(cur))
+        {
+            // Stopped by an error: Play resumes where the bar was moved to.
+            self.resume_point = Some((tid(cur), secs));
             self.notify_seek(secs);
         } else {
             // The clock may have jumped ahead to the target (preview_seek): read it back.
@@ -2784,18 +2861,15 @@ impl Player {
     // -------------------------------------------------------------- §3.3 gapless
 
     async fn gapless_refresh(&mut self) {
-        let enabled = self.gapless_supported && self.gapless_setting && !self.exclusive && !self.bit_perfect && self.current.is_some() && !self.current_is_video();
+        let enabled = self.gapless_setting
+            && (self.gapless_supported || self.exclusive || self.bit_perfect)
+            && self.current.is_some()
+            && !self.current_is_video();
         let next = if !enabled || self.prefs.repeat == 2 {
             None
         } else {
             let head = self.manual.first().or(self.queue.first()).cloned();
-            head.filter(|h| {
-                !unavailable(h) && !is_video(h) && !self.is_blocked(h)
-                    && match h.get("_source").filter(|s| !s.is_null()) {
-                        Some(s) => self.playback_source.as_ref().map(|p| p["id"] == s["id"]).unwrap_or(false),
-                        None => true,
-                    }
-            })
+            head.filter(|h| !unavailable(h) && !is_video(h) && !self.is_blocked(h))
         };
         let Some(next) = next else {
             self.pending_next = None;

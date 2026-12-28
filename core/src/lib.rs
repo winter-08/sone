@@ -5,6 +5,8 @@ pub mod launch;
 pub mod cache;
 pub mod commands;
 mod crypto;
+#[cfg(target_os = "linux")]
+mod device_reserve;
 mod discord;
 mod discord_ipc;
 mod embedded_config;

@@ -671,8 +671,8 @@ fn playback_tab(s: &App) -> El {
     let (bp, ex) = (v.bit_perfect, v.exclusive);
     let gapless_supported = utility::get_gapless_supported();
     let gapless = utility::get_gapless(st());
-    let gapless_off = !gapless_supported || ex || bp;
-    let gapless_why = if !gapless_supported { "Requires GStreamer 1.24 or newer" } else { "Available in normal mode only" };
+    let gapless_off = !gapless_supported && !ex && !bp;
+    let gapless_why = "Requires GStreamer 1.24 or newer";
     let norm = utility::get_volume_normalization(st());
     let has_playback = v.current.is_some() || !v.queue.is_empty();
     let content = move |which: Content, on: bool| {
@@ -698,7 +698,7 @@ fn playback_tab(s: &App) -> El {
         .child(section("Playback"))
         .child(card(vec![
             switch_row("pb-autoplay", "Autoplay", "Play similar tracks when the queue ends", autoplay, None, move |_: &mut App| controller::send(Cmd::SetAutoplay(!autoplay))),
-            switch_row("pb-gapless", "Gapless playback", "Seamless transitions between continuous tracks (normal mode)", gapless && !gapless_off, gapless_off.then_some(gapless_why),
+            switch_row("pb-gapless", "Gapless playback", "Seamless transitions between continuous tracks", gapless && !gapless_off, gapless_off.then_some(gapless_why),
                 move |_: &mut App| controller::send(Cmd::SetGapless(!gapless))),
             switch_row("pb-normalize", "Normalize volume", if bp { "Disabled while bit-perfect output is on" } else { "Even out volume differences between tracks" }, norm,
                 bp.then_some("Disabled in bit-perfect mode"), move |_: &mut App| {

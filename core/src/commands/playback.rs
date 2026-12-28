@@ -198,6 +198,7 @@ pub async fn play_tidal_track(
     state: State<'_, AppState>,
     track_id: u64,
     use_track_gain: bool,
+    start_secs: Option<f32>,
 ) -> Result<StreamInfo, SoneError> {
     let (stream_info, uri, norm_gain, rg, peak, is_dash) =
         resolve_play_uri(state.inner(), track_id, use_track_gain).await?;
@@ -224,11 +225,11 @@ pub async fn play_tidal_track(
     let player = state.audio_player.clone();
     tokio::task::spawn_blocking(move || {
         player.set_normalization_gain(norm_gain)?;
-        player.play_url(&uri, None)
+        player.play_url(&uri, start_secs)
     })
         .await
         .map_err(|e| SoneError::Audio(e.to_string()))?
-        .map_err(SoneError::Audio)?;
+        .map_err(crate::audio::worker_error)?;
 
     // Save last played track
     if let Err(e) = state.update_settings(|s| s.last_track_id = Some(track_id)) {
@@ -257,7 +258,7 @@ pub async fn set_next_track(
     state
         .audio_player
         .set_next_track(uri, gain, track_id, qid, rg, peak, is_dash)
-        .map_err(SoneError::Audio)?;
+        .map_err(crate::audio::worker_error)?;
     Ok(info)
 }
 
@@ -355,6 +356,14 @@ pub fn set_volume(state: State<'_, AppState>, level: f32) -> Result<(), SoneErro
 pub async fn get_playback_position(state: State<'_, AppState>) -> Result<f32, SoneError> {
     let player = state.audio_player.clone();
     tokio::task::spawn_blocking(move || player.get_position())
+        .await
+        .map_err(|e| SoneError::Audio(e.to_string()))?
+        .map_err(SoneError::Audio)
+}
+
+pub async fn is_audio_playing(state: State<'_, AppState>) -> Result<bool, SoneError> {
+    let player = state.audio_player.clone();
+    tokio::task::spawn_blocking(move || player.is_playing())
         .await
         .map_err(|e| SoneError::Audio(e.to_string()))?
         .map_err(SoneError::Audio)
