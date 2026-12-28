@@ -864,6 +864,8 @@ struct Player {
     source_req: u64,
     /// Where Play picks the current track back up after a stream error stopped it.
     resume_point: Option<(u64, f64)>,
+    /// Toast once per run of subscription previews; a full stream re-arms it.
+    preview_notice_armed: bool,
 }
 
 impl Player {
@@ -916,6 +918,7 @@ impl Player {
             qitems: Default::default(),
             source_req: 0,
             resume_point: None,
+            preview_notice_armed: true,
         }
     }
 
@@ -1747,6 +1750,21 @@ impl Player {
         }
     }
 
+    /// Toast once per run of 30-second subscription previews; a full stream re-arms it.
+    fn check_preview_notice(&mut self, info: &Value) {
+        if !info.is_object() {
+            return;
+        }
+        if info["assetPresentation"].as_str() != Some("PREVIEW") {
+            self.preview_notice_armed = true;
+            return;
+        }
+        if info["previewReason"].as_str() == Some("FULL_REQUIRES_SUBSCRIPTION") && self.preview_notice_armed {
+            self.preview_notice_armed = false;
+            self.toast_error("Your TIDAL subscription isn't active, so only 30-second previews will play.");
+        }
+    }
+
     /// playTrack (§2.1). `chosen_by_user`, `skip_history`, `quiet_unplayable`, `retry_rl`, `context_first`.
     async fn play_track(&mut self, track: Value, chosen_by_user: bool, skip_history: bool, quiet_unplayable: bool, retry_rl: bool, context_first: bool) -> Result<(), Fail> {
         // Content filter first (§2.1 step 1): nothing else changes.
@@ -1793,6 +1811,7 @@ impl Player {
         }
         match res {
             Ok(info) => {
+                self.check_preview_notice(&info);
                 self.stream_info = Some(info);
                 self.playing = true;
                 self.fail_count = 0;
@@ -2253,6 +2272,7 @@ impl Player {
         self.autoplay_ids.clear();
         self.fail_count = 0;
         self.resume_point = None;
+        self.preview_notice_armed = true;
         self.login_seq += 1;
         self.login = Login::Idle;
         self.login_creds = None;
@@ -2301,6 +2321,7 @@ impl Player {
                     self.mark_loading(true);
                     match self.invoke_play(&cur).await {
                         Ok(info) => {
+                            self.check_preview_notice(&info);
                             self.stream_info = Some(info);
                             self.playing = true;
                             self.notify_seek(0.0);
@@ -2340,8 +2361,9 @@ impl Player {
                     }
                     if unavailable(&next) {
                         self.manual.remove(0);
-                        if self.record_unplayable(&mut toasted) {
-                            return;
+                        if !toasted {
+                            self.toast("Track unavailable — skipping");
+                            toasted = true;
                         }
                         continue;
                     }
@@ -2391,8 +2413,9 @@ impl Player {
                     continue;
                 }
                 if unavailable(&next) {
-                    if self.record_unplayable(&mut toasted) {
-                        return;
+                    if !toasted {
+                        self.toast("Track unavailable — skipping");
+                        toasted = true;
                     }
                     continue;
                 }
@@ -2569,6 +2592,7 @@ impl Player {
         stamped["_playingFrom"] = self.playback_source.clone().unwrap_or(Value::Null);
         stamped["_contextFrom"] = self.context_source.clone().unwrap_or(Value::Null);
         self.set_current(Some(stamped.clone()));
+        self.check_preview_notice(&info);
         self.stream_info = Some(info);
         self.playing = !self.user_paused;
         self.fail_count = 0;
@@ -2750,6 +2774,7 @@ impl Player {
             self.resume_point = None;
             match self.invoke_play_at(&cur, resume_at.map(|s| s as f32)).await {
                 Ok(info) => {
+                    self.check_preview_notice(&info);
                     self.stream_info = Some(info);
                     self.notify_seek(resume_at.unwrap_or(0.0));
                     self.pending_next = None;

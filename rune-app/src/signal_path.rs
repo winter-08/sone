@@ -277,6 +277,42 @@ fn source_summary(stream: Option<&Value>) -> String {
     parts.join(" ")
 }
 
+/// Readable quality tier label, matching the quality badge (fix 4a5491e7).
+pub fn quality_label(code: Option<&str>) -> Option<&'static str> {
+    match code?.to_uppercase().as_str() {
+        "HI_RES_LOSSLESS" | "HI_RES" => Some("HI-RES LOSSLESS"),
+        "LOSSLESS" => Some("LOSSLESS"),
+        "HIGH" => Some("HIGH"),
+        "LOW" => Some("LOW"),
+        _ => None,
+    }
+}
+
+/// Output mode, bit-perfect and route, in user-facing words instead of backend ids (fix b88ac213).
+pub fn output_mode_facts(sp: Option<&Value>, d: &Derived) -> Vec<String> {
+    let Some(v) = sp.filter(|v| s(v, "backend").is_some()) else { return vec![] };
+    let mut flags = vec![];
+    flags.push(if b(v, "exclusiveMode") { "exclusive" } else { "normal" }.to_string());
+    if b(v, "bitPerfect") {
+        flags.push("bit-perfect".to_string());
+    }
+    if d.direct_alsa {
+        flags.push("ALSA direct".to_string());
+    } else if let Some(server) = v.get("osMixer").and_then(|m| s(m, "server")) {
+        flags.push(server.to_string());
+    }
+    flags
+}
+
+fn is_subscription_preview(stream: Option<&Value>) -> bool {
+    stream.is_some_and(|i| {
+        s(i, "assetPresentation") == Some("PREVIEW")
+            && s(i, "previewReason") == Some("FULL_REQUIRES_SUBSCRIPTION")
+    })
+}
+
+const PREVIEW_NOTE: &str = "30-second preview · Subscription not active";
+
 /// The verdict's one line (SignalPathPanel's headline).
 pub fn headline(sp: Option<&Value>, stream: Option<&Value>, d: &Derived) -> String {
     let Some(v) = sp.filter(|v| s(v, "backend").is_some()) else { return "Idle — no track playing".into() };
@@ -354,7 +390,7 @@ pub fn flow(sp: Option<&Value>, stream: Option<&Value>, track_quality: Option<&s
     let v = sp.unwrap_or(&null);
     let d = derive(sp);
     let codec = stream.and_then(|i| s(i, "codec")).map(str::to_uppercase);
-    let quality = stream.and_then(|i| s(i, "audioQuality")).or(track_quality).map(str::to_string);
+    let quality = quality_label(stream.and_then(|i| s(i, "audioQuality")).or(track_quality)).map(str::to_string);
     let line = source_summary(stream);
     let mixer = v.get("osMixer").filter(|m| m.is_object());
     let (mix_fmt, mix_rate, mix_tertiary) = if d.direct_alsa {
@@ -581,23 +617,39 @@ pub fn overlay(v: &View) -> Option<El> {
     let track_quality = v.current.as_ref().and_then(|c| c.track["audioQuality"].as_str().map(str::to_string));
     let d = derive(sp);
     let head = headline(sp, stream, &d);
-    let (word, ring) = if d.pristine { ("PRISTINE", green()) } else { ("MODIFIED", amber()) };
-    let body = if p.expanded { full(v, sp, stream, track_quality.as_deref(), &d, word, ring, &head) } else { compact(sp, stream, &d, word, ring, &head) };
+    let (nodes, cables) = flow(sp, stream, track_quality.as_deref());
+    let has_lossy = cables.iter().any(|c| c.state == State::Lossy);
+    let (word, ring) = if d.pristine {
+        ("PRISTINE", green())
+    } else if has_lossy {
+        ("LOSSY", red())
+    } else {
+        ("MODIFIED", amber())
+    };
+    let preview = is_subscription_preview(stream);
+    let body = if p.expanded {
+        full(v, sp, stream, track_quality.as_deref(), &d, nodes, cables, word, ring, &head, preview)
+    } else {
+        compact(sp, stream, &d, word, ring, &head, preview)
+    };
     Some(ui::dialog_frame::<App>("sp-layer", "signal-path", "Signal path", ("sp-close", "Close dialog"), if p.expanded { 680.0 } else { 480.0 }, None, None, body, close))
 }
 
-fn compact(sp: Option<&Value>, stream: Option<&Value>, d: &Derived, word: &str, ring: Color, head: &str) -> El {
+fn compact(sp: Option<&Value>, stream: Option<&Value>, d: &Derived, word: &str, ring: Color, head: &str, preview: bool) -> El {
     let mut c = col().w_full().items_center().pt(20.0).gap(0.0)
         .child(el().size(176.0, 176.0).radius(88.0).border(3.0, ring.alpha(0.55)).mb(28.0).items_center().justify_center().a11y_hidden()
             .child(el().absolute(8.0, 8.0).size(160.0, 160.0).radius(80.0).border(1.0, ring.alpha(0.18)))
             .child(text(word.to_string()).font(mono(19.0, 700.0).tracking(3.4)).color(ring)))
-        .child(text(head.to_string()).font(t(13.0, 500.0).lh(20.0)).color(white(theme::TEXT)).max_w(360.0).wrap().align(rune::Align::Center).mb(16.0).label(format!("{word}: {head}")));
+        .child(text(head.to_string()).font(t(13.0, 500.0).lh(20.0)).color(white(theme::TEXT)).max_w(360.0).wrap().align(rune::Align::Center).mb(if preview { 8.0 } else { 16.0 }).label(format!("{word}: {head}")));
+    if preview {
+        c = c.child(text(PREVIEW_NOTE).font(t(11.0, 500.0)).color(red()).mb(16.0));
+    }
     let summary = source_summary(stream);
     let dac = dac_name(sp);
     if !summary.is_empty() || dac.is_some() {
         let mut facts = col().items_center().gap(2.0).mb(16.0).max_w(360.0);
         if !summary.is_empty() {
-            let q = stream.and_then(|i| s(i, "audioQuality")).map_or(String::new(), |q| format!(" · {q}"));
+            let q = quality_label(stream.and_then(|i| s(i, "audioQuality"))).map_or(String::new(), |q| format!(" · {q}"));
             facts = facts.child(text(format!("{summary}{q}")).font(mono(11.0, 500.0)).color(white(0.6)));
         }
         if let Some(n) = dac {
@@ -605,23 +657,9 @@ fn compact(sp: Option<&Value>, stream: Option<&Value>, d: &Derived, word: &str, 
         }
         c = c.child(facts);
     }
-    if let Some(v) = sp {
-        let mut flags = vec![];
-        if b(v, "exclusiveMode") {
-            flags.push("exclusive".to_string());
-        }
-        if b(v, "bitPerfect") {
-            flags.push("bit-perfect".to_string());
-        }
-        if let Some(server) = v.get("osMixer").and_then(|m| s(m, "server")).filter(|_| !d.direct_alsa) {
-            flags.push(server.to_string());
-        }
-        if let Some(be) = s(v, "backend") {
-            flags.push(be.to_string());
-        }
-        if !flags.is_empty() {
-            c = c.child(text(flags.join(" · ").to_uppercase()).font(mono(10.5, 500.0).tracking(1.0)).color(white(0.45)).mb(24.0));
-        }
+    let flags = output_mode_facts(sp, d);
+    if !flags.is_empty() {
+        c = c.child(text(flags.join(" · ").to_uppercase()).font(mono(10.5, 500.0).tracking(1.0)).color(white(0.45)).mb(24.0));
     }
     c.child(theme::focusable(row().key("sp-expand").role("button").label("See the full path")).h(32.0).px(16.0).gap(8.0).radius(16.0).items_center()
         .fill(white(0.06)).border(1.0, white(0.08)).hover(white(0.12)).cursor(rune::Cursor::Pointer)
@@ -631,18 +669,21 @@ fn compact(sp: Option<&Value>, stream: Option<&Value>, d: &Derived, word: &str, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn full(v: &View, sp: Option<&Value>, stream: Option<&Value>, track_quality: Option<&str>, d: &Derived, word: &str, ring: Color, head: &str) -> El {
-    let (nodes, cables) = flow(sp, stream, track_quality);
+fn full(v: &View, sp: Option<&Value>, stream: Option<&Value>, track_quality: Option<&str>, d: &Derived, nodes: [Node; 4], cables: [Cable; 3], word: &str, ring: Color, head: &str, preview: bool) -> El {
+    let mut header_col = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(text(word.to_string()).font(mono(14.0, 700.0).tracking(2.1)).color(ring))
+        .child(text(head.to_string()).font(t(11.0, 500.0)).color(white(0.6)).truncate());
+    if preview {
+        header_col = header_col.child(text(PREVIEW_NOTE).font(t(11.0, 500.0)).color(red()));
+    }
     let mut c = col().w_full().gap(0.0)
         .child(row().w_full().gap(12.0).items_center().pb(14.0).mr(40.0)
             .child(el().size(10.0, 10.0).radius(5.0).fill(ring).a11y_hidden())
-            .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                .child(text(word.to_string()).font(mono(14.0, 700.0).tracking(2.1)).color(ring))
-                .child(text(head.to_string()).font(t(11.0, 500.0)).color(white(0.6)).truncate())));
+            .child(header_col));
     // the track
     if let Some(cur) = &v.current {
         let summary = source_summary(stream);
-        let quality = stream.and_then(|i| s(i, "audioQuality")).or(track_quality);
+        let quality = quality_label(stream.and_then(|i| s(i, "audioQuality")).or(track_quality));
         let mut facts: Vec<String> = vec![];
         if !summary.is_empty() {
             facts.push(summary);
