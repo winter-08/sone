@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 
 use crate::SoneError;
 
-use super::{ScrobbleProvider, ScrobbleResult, ScrobbleTrack};
+use super::{request_error, ScrobbleProvider, ScrobbleResult, ScrobbleTrack};
 
 const API_BASE: &str = "https://api.listenbrainz.org";
 
@@ -51,15 +51,23 @@ impl ListenBrainzProvider {
             .timeout(Duration::from_secs(5))
             .send()
             .await
-            .map_err(|e| SoneError::Scrobble(format!("validate-token request failed: {e}")))?;
+            .map_err(|e| request_error("validate-token request", e))?;
 
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| SoneError::Scrobble(format!("validate-token parse failed: {e}")))?;
+            .map_err(|e| request_error("validate-token parse", e))?;
 
-        if !status.is_success() || body.get("valid").and_then(|v| v.as_bool()) != Some(true) {
+        Self::validated_username(status, &body)
+    }
+
+    fn validated_username(status: reqwest::StatusCode, body: &Value) -> Result<String, SoneError> {
+        let valid = body.get("valid").and_then(|v| v.as_bool());
+        if valid == Some(false) {
+            return Err(SoneError::user("scrobble.invalidToken"));
+        }
+        if !status.is_success() || valid != Some(true) {
             let msg = body
                 .get("message")
                 .and_then(|m| m.as_str())
@@ -134,27 +142,39 @@ impl ListenBrainzProvider {
         &self,
         listen_type: &str,
         payload: Vec<Value>,
-    ) -> Result<reqwest::Response, SoneError> {
-        let token = self.get_token().await?;
+        timeout: Duration,
+    ) -> Result<reqwest::Response, ScrobbleResult> {
+        let token = match self.get_token().await {
+            Ok(t) => t,
+            Err(e) => return Err(ScrobbleResult::AuthError(e.to_string())),
+        };
 
         let body = json!({
             "listen_type": listen_type,
             "payload": payload,
         });
 
-        let client = self
-            .http
-            .client()
-            .map_err(|e| SoneError::ProxyBlocked { reason: e.cause })?;
+        let client = match self.http.client() {
+            Ok(c) => c,
+            Err(e) => return Err(ScrobbleResult::Unreachable(format!("proxy blocked: {}", e.cause))),
+        };
         let resp = client
             .post(format!("{API_BASE}/1/submit-listens"))
             .header("Authorization", format!("Token {token}"))
             .header("Content-Type", "application/json")
             .json(&body)
-            .timeout(Duration::from_secs(5))
+            .timeout(timeout)
             .send()
             .await
-            .map_err(|e| SoneError::Scrobble(format!("submit-listens request failed: {e}")))?;
+            .map_err(|e| {
+                let unreachable = crate::proxy_http::is_transport_failure(&e);
+                let msg = format!("submit-listens request failed: {}", e.without_url());
+                if unreachable {
+                    ScrobbleResult::Unreachable(msg)
+                } else {
+                    ScrobbleResult::Retryable(msg)
+                }
+            })?;
 
         Ok(resp)
     }
@@ -189,9 +209,12 @@ impl ScrobbleProvider for ListenBrainzProvider {
             "track_metadata": metadata,
         })];
 
-        let resp = match self.submit("playing_now", payload).await {
+        let resp = match self
+            .submit("playing_now", payload, super::NOW_PLAYING_TIMEOUT)
+            .await
+        {
             Ok(r) => r,
-            Err(_) => return ScrobbleResult::Retryable("request failed".into()),
+            Err(r) => return r,
         };
 
         let status = resp.status();
@@ -223,9 +246,12 @@ impl ScrobbleProvider for ListenBrainzProvider {
             })
             .collect();
 
-        let resp = match self.submit(listen_type, payload).await {
+        let resp = match self
+            .submit(listen_type, payload, super::SCROBBLE_TIMEOUT)
+            .await
+        {
             Ok(r) => r,
-            Err(_) => return ScrobbleResult::Retryable("request failed".into()),
+            Err(r) => return r,
         };
 
         let status = resp.status();
@@ -274,6 +300,39 @@ mod tests {
             artist_primary: "A".to_string(),
             artist_mbids: mbids,
         }
+    }
+
+    #[test]
+    fn a_rejected_token_has_its_own_message() {
+        let answer = json!({ "code": 200, "message": "Token invalid.", "valid": false });
+        assert!(matches!(
+            ListenBrainzProvider::validated_username(reqwest::StatusCode::OK, &answer),
+            Err(SoneError::User {
+                code: "scrobble.invalidToken",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn other_token_check_failures_keep_their_text() {
+        let answer = json!({ "code": 503, "message": "Service unavailable" });
+        assert!(matches!(
+            ListenBrainzProvider::validated_username(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                &answer
+            ),
+            Err(SoneError::Scrobble(m)) if m == "validate-token failed: Service unavailable"
+        ));
+    }
+
+    #[test]
+    fn a_valid_token_gives_the_username() {
+        let answer = json!({ "code": 200, "valid": true, "user_name": "someone" });
+        assert_eq!(
+            ListenBrainzProvider::validated_username(reqwest::StatusCode::OK, &answer).unwrap(),
+            "someone"
+        );
     }
 
     #[test]
