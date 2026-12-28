@@ -106,13 +106,14 @@ fn cover_url(uuid: &str, pt: f32) -> String {
     cdn(uuid, if p <= 160.0 { 160 } else if p <= 320.0 { 320 } else if p <= 640.0 { 640 } else { 1280 })
 }
 
-/// Artist pictures: 160, 320, 480, 750; there is no 640 or 1280 (types.ts getTidalArtistImageUrl).
+/// Artist pictures: 160, 320, 480, 750; there is no 640 or 1280. Only 160 and 320 exist for
+/// every artist (480 403s for many lesser-known ones), so anything up to 480 snaps to 320.
 fn artist_url(uuid: &str, pt: f32) -> String {
     if uuid.starts_with("http") {
         return uuid.to_string();
     }
     let p = px(pt);
-    cdn(uuid, if p <= 160.0 { 160 } else if p <= 320.0 { 320 } else if p <= 480.0 { 480 } else { 750 })
+    cdn(uuid, if p <= 160.0 { 160 } else if p <= 480.0 { 320 } else { 750 })
 }
 
 fn nonempty(v: &Value) -> Option<&str> {

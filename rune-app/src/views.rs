@@ -2762,7 +2762,7 @@ pub(crate) fn play_feed_item(kind: &str, id: Value, title: &str) {
                 let mid = id.as_str().map(str::to_string).unwrap_or_else(|| id.to_string());
                 use sone_core::host::Manager;
                 let h = crate::host().clone();
-                match sone_core::commands::pages::get_mix_items(h.state::<sone_core::AppState>(), mid.clone()).await {
+                match sone_core::commands::pages::get_mix_items(h.state::<sone_core::AppState>(), h.clone(), mid.clone()).await {
                     Ok(m) => {
                         let v = serde_json::to_value(m).unwrap_or(Value::Null);
                         let tracks = v["tracks"].as_array().or(v["items"].as_array()).cloned().unwrap_or_default();

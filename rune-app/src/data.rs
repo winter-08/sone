@@ -525,7 +525,7 @@ async fn fetch(key: &Key) -> Result<Value, String> {
         Key::Feed => v!(sone_core::commands::feed::get_feed(st(), uid().await?)),
         Key::Credits(id) => v!(metadata::get_track_credits(st(), *id)),
         Key::ArtistBio(id) => v!(pages::get_artist_bio(st(), h.clone(), *id)),
-        Key::Mix(id) => v!(pages::get_mix_items(st(), id.clone())),
+        Key::Mix(id) => v!(pages::get_mix_items(st(), h.clone(), id.clone())),
         Key::UserProfile => v!(sone_core::commands::profile::get_profile(st(), uid().await?)),
         // AddToPlaylistMenu: the first 500, then every further page (the picker lists them all).
         Key::AllPlaylists => {

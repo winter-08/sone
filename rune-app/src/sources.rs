@@ -213,7 +213,7 @@ pub async fn build(h: &AppHandle, kind: &str, id: &str) -> Option<Loader> {
             Some(Loader::new(meta, vec![], Some(Pager::Artist(aid)), true, false))
         }
         "mix" => {
-            let m = match pages::get_mix_items(st(), id.to_string()).await {
+            let m = match pages::get_mix_items(st(), h.clone(), id.to_string()).await {
                 Ok(m) => m,
                 Err(e) => {
                     log::warn!("[rune] mcp play_source mix {id}: {e}");

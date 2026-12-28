@@ -522,6 +522,10 @@ fn main() {
     handle.listen_any(|ev| {
         if ev.event() == "theme-file-changed" {
             theme::on_file_changed(ev.payload());
+        } else if ev.event() == "mix-page-refreshed"
+            && let Ok(id) = serde_json::from_str::<String>(ev.payload())
+        {
+            data::refresh(&data::Key::Mix(id));
         }
         mcp_sync::on_event(ev.event(), ev.payload());
         controller::on_backend_event(ev.event(), ev.payload())

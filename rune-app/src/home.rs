@@ -291,7 +291,9 @@ pub(crate) fn section(scope: &str, si: usize, sec: &Value, w: f32) -> Option<El>
         return Some(shortcuts(&items, w));
     }
     let view_all = sec["apiPath"].as_str().filter(|p| !p.is_empty() && sec["hasMore"].as_bool() != Some(false)).map(str::to_string);
-    let compact = kind == "COMPACT_GRID_CARD" || title == "Recently played";
+    let compact = kind == "COMPACT_GRID_CARD"
+        || sec["moduleId"].as_str() == Some("CONTINUE_LISTEN_TO")
+        || title == "Recently played";
     // HomeSection: the backend types a row from its first item, so a row of mixed kinds can come
     // as TRACK_LIST; it shows as cards then (a track list would hand albums to the player).
     let mixed = items.iter().map(data::kind).filter(|k| !k.is_empty()).collect::<std::collections::HashSet<_>>().len() > 1;

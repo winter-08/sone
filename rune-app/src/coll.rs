@@ -66,6 +66,9 @@ pub struct Edit {
     pub title: TextEdit,
     pub desc: TextEdit,
     pub public: bool,
+    pub orig_title: String,
+    pub orig_desc: String,
+    pub orig_public: bool,
     pub saving: bool,
     pub error: Option<String>,
 }

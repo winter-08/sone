@@ -149,7 +149,17 @@ pub fn page(s: &App, uuid: &str, v: &View) -> El {
         let (u2, t2, desc2) = (u1.clone(), t1.clone(), desc1.clone());
         actions = actions
             .child(header_btn("pl-edit", "Edit playlist", "Edit", G::Pencil, false).on_press(move |s: &mut App| {
-                s.nav.coll.edit = Some(Edit { uuid: u1.clone(), title: TextEdit::new(&t1), desc: TextEdit::new(&desc1), public, saving: false, error: None });
+                s.nav.coll.edit = Some(Edit {
+                    uuid: u1.clone(),
+                    title: TextEdit::new(&t1),
+                    desc: TextEdit::new(&desc1),
+                    public,
+                    orig_title: t1.clone(),
+                    orig_desc: desc1.clone(),
+                    orig_public: public,
+                    saving: false,
+                    error: None,
+                });
             }))
             .child(header_btn("pl-public", if public { "Make playlist private" } else { "Make playlist public" }, if public { "Public" } else { "Private" }, if public { G::Unlock } else { G::Lock }, public)
                 .on_press(move |_: &mut App| set_access(u2.clone(), t2.clone(), desc2.clone(), !public)));
@@ -252,12 +262,12 @@ fn is_public(d: &Value) -> bool {
 
 /// Make it public or private (handleToggleAccess): shows at once, then saves; put back if the
 /// server refuses.
-fn set_access(uuid: String, title: String, desc: String, public: bool) {
+fn set_access(uuid: String, _title: String, _desc: String, public: bool) {
     ACCESS.lock().unwrap().insert(uuid.clone(), public);
     data::bump_version();
     sone_core::host::async_runtime::spawn(async move {
         let st = crate::host().state::<AppState>();
-        match library::update_playlist(st, uuid.clone(), title, desc, (if public { "PUBLIC" } else { "UNLISTED" }).into()).await {
+        match library::update_playlist(st, uuid.clone(), None, None, Some((if public { "PUBLIC" } else { "UNLISTED" }).into())).await {
             Ok(_) => {
                 data::refresh(&Key::Playlist(uuid));
                 interact::toast((if public { "Playlist is now public" } else { "Playlist is now private" }).into(), Kind::Success);
@@ -398,12 +408,20 @@ fn save_edit(s: &mut App) {
     if title.is_empty() || e.saving {
         return;
     }
+    let desc: String = e.desc.text.chars().take(500).collect();
+    let new_title = (title != e.orig_title).then(|| title.clone());
+    let new_desc = (desc != e.orig_desc).then_some(desc);
+    let new_access = (e.public != e.orig_public).then(|| if e.public { "PUBLIC" } else { "UNLISTED" }.to_string());
+    if new_title.is_none() && new_desc.is_none() && new_access.is_none() {
+        s.nav.coll.edit = None;
+        return;
+    }
     e.saving = true;
     e.error = None;
-    let (uuid, desc, public) = (e.uuid.clone(), e.desc.text.chars().take(500).collect::<String>(), e.public);
+    let (uuid, public) = (e.uuid.clone(), e.public);
     sone_core::host::async_runtime::spawn(async move {
         let st = crate::host().state::<AppState>();
-        match library::update_playlist(st, uuid.clone(), title.clone(), desc, (if public { "PUBLIC" } else { "UNLISTED" }).into()).await {
+        match library::update_playlist(st, uuid.clone(), new_title, new_desc, new_access).await {
             Ok(_) => {
                 ACCESS.lock().unwrap().insert(uuid.clone(), public);
                 data::refresh(&Key::Playlist(uuid));

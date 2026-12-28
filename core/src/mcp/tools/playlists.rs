@@ -6,6 +6,7 @@ use serde::Deserialize;
 use crate::host::{Emitter, Manager};
 
 use crate::AppState;
+use crate::commands::library::after_playlist_write;
 use crate::mcp::events::{
     EV_PLAYLIST_CREATED, EV_PLAYLIST_DELETED, EV_PLAYLIST_TRACKS_CHANGED, EV_PLAYLIST_UPDATED,
     PlaylistDeletedPayload, PlaylistTracksChangedPayload, PlaylistUpdatedPayload,
@@ -227,32 +228,21 @@ impl SoneMcpServer {
         &self,
         Parameters(args): Parameters<UpdatePlaylistArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        if args.name.is_none() && args.description.is_none() {
+            return Err(ErrorData::invalid_params(
+                "give a new name, a new description, or both",
+                None,
+            ));
+        }
         let state = self.app_handle.state::<AppState>();
         let mut client = state.tidal_client.lock().await;
-        // Fetch current playlist details to use as fallback for unchanged fields.
-        let current = client
-            .get_playlist_details(&args.playlist_uuid)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let current_name = current
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let current_desc = current
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let current_access = current
-            .get("accessType")
-            .and_then(|v| v.as_str())
-            .unwrap_or("PUBLIC")
-            .to_string();
-        let new_name = args.name.as_deref().unwrap_or(&current_name);
-        let new_desc = args.description.as_deref().unwrap_or(&current_desc);
         client
-            .update_playlist(&args.playlist_uuid, new_name, new_desc, &current_access)
+            .update_playlist(
+                &args.playlist_uuid,
+                args.name.as_deref(),
+                args.description.as_deref(),
+                None,
+            )
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let user_id = require_user_id(&client)?;
@@ -340,16 +330,14 @@ impl SoneMcpServer {
             args.playlist_name.as_deref(),
         )
         .await?;
-        let added = client
+        let result = client
             .add_tracks_to_playlist(&uuid, &args.track_ids, OnDupes::Skip)
+            .await;
+        let added = after_playlist_write(&state.disk_cache, &uuid, result)
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
             .len();
         let skipped_duplicates = args.track_ids.len().saturating_sub(added);
-        state
-            .disk_cache
-            .invalidate_tag(&format!("playlist:{}", uuid))
-            .await;
         self.app_handle
             .emit(
                 EV_PLAYLIST_TRACKS_CHANGED,
@@ -379,14 +367,12 @@ impl SoneMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let state = self.app_handle.state::<AppState>();
         let client = state.tidal_client.lock().await;
-        client
+        let result = client
             .remove_track_from_playlist(&args.playlist_uuid, args.index)
+            .await;
+        after_playlist_write(&state.disk_cache, &args.playlist_uuid, result)
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        state
-            .disk_cache
-            .invalidate_tag(&format!("playlist:{}", args.playlist_uuid))
-            .await;
         self.app_handle
             .emit(
                 EV_PLAYLIST_TRACKS_CHANGED,

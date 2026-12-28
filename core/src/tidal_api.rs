@@ -52,6 +52,8 @@ fn rate_limited_error(secs: u64) -> SoneError {
 }
 
 const TIDAL_AUTH_URL: &str = "https://auth.tidal.com/v1/oauth2";
+/// Page size for a v2 view-all that lists nothing without one.
+const VIEW_ALL_LIMIT: &str = "50";
 
 /// Tests point the token refresh at a local server.
 #[cfg(test)]
@@ -2021,28 +2023,31 @@ impl TidalClient {
     }
 
     pub async fn update_playlist(
+        &mut self,
+        playlist_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        access_type: Option<&str>,
+    ) -> Result<(), SoneError> {
+        let body = playlist_update_body(playlist_id, title, description, access_type);
+        match self.patch_playlist(playlist_id, &body).await {
+            Err(SoneError::Api { status: 401, .. }) => {
+                self.refresh_token().await?;
+                self.patch_playlist(playlist_id, &body).await
+            }
+            result => result,
+        }
+    }
+
+    async fn patch_playlist(
         &self,
         playlist_id: &str,
-        title: &str,
-        description: &str,
-        access_type: &str,
-    ) -> Result<TidalPlaylist, SoneError> {
+        body: &serde_json::Value,
+    ) -> Result<(), SoneError> {
         let tokens = self.tokens.as_ref().ok_or(SoneError::NotAuthenticated)?;
 
-        let body = serde_json::json!({
-            "data": {
-                "id": playlist_id,
-                "type": "playlists",
-                "attributes": {
-                    "name": title,
-                    "description": description,
-                    "accessType": access_type
-                }
-            }
-        });
-
         log::debug!(
-            "[update_playlist]: url={}/playlists/{}, body={}",
+            "[patch_playlist]: url={}/playlists/{}, body={}",
             TIDAL_OPENAPI_URL,
             playlist_id,
             body
@@ -2054,16 +2059,16 @@ impl TidalClient {
             .header("Authorization", format!("Bearer {}", tokens.access_token))
             .header("Content-Type", "application/vnd.api+json")
             .query(&[("countryCode", self.country_code.as_str())])
-            .json(&body);
+            .json(body);
         let response = self.dispatch(generation, request).await?;
 
         let status = response.status();
         let body_text = response.text().await.unwrap_or_default();
 
         log::debug!(
-            "[update_playlist]: status={}, response={}",
+            "[patch_playlist]: status={}, response={}",
             status,
-            &body_text[..body_text.len().min(500)]
+            body_text.chars().take(500).collect::<String>()
         );
 
         if !status.is_success() {
@@ -2073,27 +2078,7 @@ impl TidalClient {
             });
         }
 
-        // 204 No Content — update succeeded but no body returned
-        if body_text.is_empty() {
-            return Ok(TidalPlaylist {
-                uuid: playlist_id.to_string(),
-                title: title.to_string(),
-                description: Some(description.to_string()),
-                image: None,
-                number_of_tracks: None,
-                number_of_videos: None,
-                creator: None,
-                playlist_type: Some("USER".to_string()),
-                duration: None,
-                last_updated: None,
-                access_type: Some(access_type.to_string()),
-            });
-        }
-
-        let resp = serde_json::from_str::<OpenApiPlaylistResponse>(&body_text)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body_text)))?;
-
-        Ok(resp.into())
+        Ok(())
     }
 
     pub async fn add_track_to_playlist(
@@ -5632,9 +5617,34 @@ impl TidalClient {
                 .await?
         };
 
-        let json: Value =
+        let mut json: Value =
             serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
+        // Some v2 view-alls (Spotlighted Uploads) list nothing unless asked
+        // for a page size.
+        if is_v2 && path.contains("/view-all") && Self::has_no_items(&json) {
+            log::debug!("[get_page] empty view-all, retrying with a limit: {}", path);
+            let body = self
+                .api_get_body(
+                    &path,
+                    &[
+                        ("countryCode", &cc),
+                        ("locale", "en_US"),
+                        ("deviceType", "BROWSER"),
+                        ("platform", "WEB"),
+                        ("limit", VIEW_ALL_LIMIT),
+                        ("offset", "0"),
+                    ],
+                )
+                .await?;
+            json = serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
+        }
         Self::parse_page_response(&json)
+    }
+
+    fn has_no_items(json: &Value) -> bool {
+        json.get("items")
+            .and_then(|i| i.as_array())
+            .is_some_and(|i| i.is_empty())
     }
 
     /// Resolve the user's artistId from `/v1/users/{id}`. Returns `Ok(None)`
@@ -7709,5 +7719,57 @@ mod auth_reply_tests {
     fn a_readable_reply_is_returned() {
         let body = r#"{"access_token":"a","refresh_token":"b","expires_in":1,"token_type":"Bearer"}"#;
         assert_eq!(parse_auth_reply::<AuthTokens>(body).unwrap().refresh_token, "b");
+    }
+}
+
+/// Holds only what is given; the playlist keeps the rest as it is.
+fn playlist_update_body(
+    playlist_id: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    access_type: Option<&str>,
+) -> serde_json::Value {
+    let attributes: serde_json::Map<_, _> = [
+        ("name", title),
+        ("description", description),
+        ("accessType", access_type),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_string(), value?.into())))
+    .collect();
+    serde_json::json!({
+        "data": { "id": playlist_id, "type": "playlists", "attributes": attributes }
+    })
+}
+
+#[cfg(test)]
+mod playlist_update_tests {
+    use super::playlist_update_body;
+
+    #[test]
+    fn holds_only_what_is_changed() {
+        let attributes = |title, description, access| {
+            playlist_update_body("p", title, description, access)["data"]["attributes"].clone()
+        };
+        assert_eq!(attributes(Some("New"), None, None), serde_json::json!({ "name": "New" }));
+        assert_eq!(attributes(None, Some(""), None), serde_json::json!({ "description": "" }));
+        assert_eq!(
+            attributes(None, None, Some("UNLISTED")),
+            serde_json::json!({ "accessType": "UNLISTED" })
+        );
+    }
+}
+
+#[cfg(test)]
+mod view_all_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_empty_items_list_counts_as_empty() {
+        let empty = serde_json::json!({"title": "Spotlighted Uploads", "items": []});
+        assert!(TidalClient::has_no_items(&empty));
+        let full = serde_json::json!({"items": [{"type": "TRACK", "data": {}}]});
+        assert!(!TidalClient::has_no_items(&full));
+        assert!(!TidalClient::has_no_items(&serde_json::json!({"rows": []})));
     }
 }
