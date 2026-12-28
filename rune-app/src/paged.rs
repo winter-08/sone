@@ -335,7 +335,7 @@ pub fn add_in_place(f: impl Fn(&PKey) -> bool, id: &str) {
             if first_page_coming(e) || e.items.iter().any(|v| item_id(v) == id) {
                 return;
             }
-            match head.ok().and_then(|(items, ..)| place(items, &id)) {
+            match head.ok().and_then(|p| place(p.items, &id)) {
                 Some((i, v)) => insert_into(&key, e, i, v),
                 None if matches!(&key, PKey::Library { kind: Lib::Playlists, folder, .. } if folder.as_str() != "root") => {}
                 None => {
@@ -368,9 +368,32 @@ pub fn loaded(key: &PKey) -> (Vec<Value>, usize, bool) {
     }
 }
 
+/// One page fetched from TIDAL.
+///
+/// Offset-paged endpoints (`Playlist`, `Loved`, library albums/artists/mixes) count
+/// unavailable tracks in `totalNumberOfItems` and in `offset`, but omit them from `items`,
+/// so a page can be shorter than its window — or empty — before the total. Those pages set
+/// `advance` to the requested window (`limit`) so the next page moves past the window
+/// instead of re-reading it or stopping early. Cursor-paged and non-totaled pages advance
+/// by `items.len()`.
+pub struct Page {
+    pub items: Vec<Value>,
+    pub total: Option<usize>,
+    pub cursor: Option<String>,
+    pub more: bool,
+    pub advance: usize,
+}
+
+/// Computes `(total, more, advance)` for an offset-windowed, totaled endpoint.
+fn totaled_window(offset: usize, limit: usize, total: Option<usize>) -> (Option<usize>, bool, usize) {
+    let advance = limit;
+    let more = total.is_some_and(|t| offset + advance < t);
+    (total, more, advance)
+}
+
 /// One page of `key` from raw offset `offset` (and `cursor`): its items, the total if the
-/// server said, the next cursor, and whether more follow.
-pub async fn fetch_page(key: &PKey, offset: usize, cursor: Option<String>) -> Result<(Vec<Value>, Option<usize>, Option<String>, bool), String> {
+/// server said, the next cursor, whether more follow, and how far `offset` advances.
+pub async fn fetch_page(key: &PKey, offset: usize, cursor: Option<String>) -> Result<Page, String> {
     let h = crate::host().clone();
     let st = || h.state::<AppState>();
     let limit = key.page_size();
@@ -378,18 +401,19 @@ pub async fn fetch_page(key: &PKey, offset: usize, cursor: Option<String>) -> Re
     fn to<T: serde::Serialize>(x: Result<T, sone_core::SoneError>) -> Result<Value, String> {
         x.map_err(|e| e.to_string()).and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
     }
-    // A page with a total: more while short of it.
+    // Offset-windowed page with a total: advance by the requested window, more while short of total.
     let totaled = |v: Value| {
         let items = v["items"].as_array().cloned().unwrap_or_default();
         let total = v["totalNumberOfItems"].as_u64().map(|t| t as usize);
-        let more = total.is_some_and(|t| offset + items.len() < t) && !items.is_empty();
-        (items, total, None, more)
+        let (total, more, advance) = totaled_window(offset, limit as usize, total);
+        Page { items, total, cursor: None, more, advance }
     };
     // A v2 page without a total: a full page means there's probably more.
     let full = |v: Value| {
         let items: Vec<Value> = v["items"].as_array().or(v.as_array()).cloned().unwrap_or_default();
-        let more = items.len() >= limit as usize;
-        (items, None, None, more)
+        let advance = items.len();
+        let more = advance >= limit as usize;
+        Page { items, total: None, cursor: None, more, advance }
     };
     Ok(match key {
         PKey::Playlist(uuid) => totaled(to(library::get_playlist_tracks_page(st(), h.clone(), uuid.clone(), off, limit, None, None).await)?),
@@ -397,20 +421,23 @@ pub async fn fetch_page(key: &PKey, offset: usize, cursor: Option<String>) -> Re
         PKey::LovedVideos => {
             let v = to(library::get_favorite_videos(st(), data::uid().await?, off, limit).await)?;
             let items = v.as_array().cloned().unwrap_or_default();
-            let more = items.len() == limit as usize;
-            (items, None, None, more)
+            let advance = items.len();
+            let more = advance == limit as usize;
+            Page { items, total: None, cursor: None, more, advance }
         }
         PKey::ArtistTracks(id) => full(to(pages::get_artist_top_tracks_all(st(), h.clone(), *id, off, limit).await)?),
         PKey::ArtistViewAll(id, path) => full(to(pages::get_artist_view_all(st(), h.clone(), *id, path.clone(), off, limit).await)?),
         PKey::Library { kind, folder, order, dir } => match kind {
             Lib::Playlists => {
-                // Cursor paging; the API's total is unreliable, so a cursor means more.
-                let v = to(library::get_playlist_folders(st(), h.clone(), folder.clone(), Some(String::new()), off, limit, order.clone(), dir.clone(), Some(cursor.unwrap_or_default())).await)?;
+                // Cursor paging; the API's total is unreliable, so stop once the cursor disappears or stops moving.
+                let sent = if offset == 0 { None } else { cursor.filter(|c| !c.is_empty()) };
+                let v = to(library::get_playlist_folders(st(), h.clone(), folder.clone(), Some(String::new()), off, limit, order.clone(), dir.clone(), Some(sent.clone().unwrap_or_default())).await)?;
                 let items = v["items"].as_array().cloned().unwrap_or_default();
                 let next = v["cursor"].as_str().filter(|c| !c.is_empty()).map(str::to_string);
                 let total = v["totalNumberOfItems"].as_u64().map(|t| t as usize);
-                let more = next.is_some() && !items.is_empty();
-                (items, total, next, more)
+                let advance = items.len();
+                let more = next.is_some() && next != sent && advance > 0;
+                Page { items, total, cursor: next, more, advance }
             }
             Lib::Albums => totaled(to(library::get_favorite_albums(st(), h.clone(), data::uid().await?, off, limit, order.clone(), dir.clone()).await)?),
             Lib::Artists => totaled(to(library::get_favorite_artists(st(), h.clone(), data::uid().await?, off, limit, order.clone(), dir.clone()).await)?),
@@ -458,6 +485,7 @@ pub fn prefetch(key: &PKey) {
 fn spawn_in(key: PKey, epoch: u64, bg: Option<crate::sched::Promote>) {
     sone_core::host::async_runtime::spawn(async move {
         let mut bg = bg;
+        let mut empty_windows = 0usize;
         loop {
             let (offset, cursor) = {
                 let st = STORE.lock().unwrap();
@@ -477,25 +505,34 @@ fn spawn_in(key: PKey, epoch: u64, bg: Option<crate::sched::Promote>) {
             let mut st = STORE.lock().unwrap();
             let Some(e) = st.get_mut(&key).filter(|e| e.epoch == epoch) else { return };
             match res {
-                Ok((items, total, cursor, more)) => {
-                    let n = items.len();
-                    let fresh: Vec<Value> = items.into_iter().filter(|v| match ident(&key, v) {
+                Ok(page) => {
+                    let n = page.items.len();
+                    let fresh: Vec<Value> = page.items.into_iter().filter(|v| match ident(&key, v) {
                         Some(id) => e.seen.insert(id),
                         None => true,
                     }).collect();
+                    let got_any = !fresh.is_empty();
                     // A page of nothing but repeats ends a list the server keeps repeating.
-                    let stalled = n > 0 && fresh.is_empty() && matches!(key, PKey::ArtistTracks(_) | PKey::ArtistViewAll(..));
+                    let stalled = n > 0 && !got_any && matches!(key, PKey::ArtistTracks(_) | PKey::ArtistViewAll(..));
                     Arc::make_mut(&mut e.items).extend(fresh);
                     // (relative: an item put in or taken out while the page was on its way
                     // moved where paging goes on from)
-                    e.next += n;
-                    e.cursor = cursor;
-                    if total.is_some() {
-                        e.total = total;
+                    e.next += page.advance;
+                    e.cursor = page.cursor;
+                    if page.total.is_some() {
+                        e.total = page.total;
                     }
-                    e.more = more && !stalled;
+                    e.more = page.more && page.advance > 0 && !stalled;
                     e.failed = None;
-                    let done = !(e.all && e.more);
+                    // Skip over an empty offset window (all unavailable tracks) instead of leaving
+                    // the list stuck short of `total`, bounded to avoid runaway paging.
+                    if got_any {
+                        empty_windows = 0;
+                    } else {
+                        empty_windows += 1;
+                    }
+                    let keep_going = e.more && (e.all || (!got_any && empty_windows < 50));
+                    let done = !keep_going;
                     if done {
                         e.loading = false;
                     }
@@ -536,11 +573,11 @@ pub async fn fetch_all(key: &PKey) -> Result<Vec<Value>, String> {
     let mut offset = 0;
     let mut cursor = None;
     for _ in 0..400 {
-        let (items, _, next, more) = fetch_page(key, offset, cursor).await?;
-        offset += items.len();
-        out.extend(items);
-        cursor = next;
-        if !more {
+        let p = fetch_page(key, offset, cursor).await?;
+        offset += p.advance;
+        out.extend(p.items);
+        cursor = p.cursor;
+        if !p.more || p.advance == 0 {
             break;
         }
     }
@@ -639,6 +676,18 @@ mod tests {
         assert_eq!((e.next, e.total), (3, Some(10)));
         drop(st);
         STORE.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn totaled_window_advances_by_limit_even_for_short_or_empty_pages() {
+        // Window 0..100 out of 450: even if TIDAL omits unavailable items, next starts at 100.
+        assert_eq!(totaled_window(0, 100, Some(450)), (Some(450), true, 100));
+        // Empty middle window 200..300 out of 450 still has more.
+        assert_eq!(totaled_window(200, 100, Some(450)), (Some(450), true, 100));
+        // Final window 400..500 reaches past 450 -> no more.
+        assert_eq!(totaled_window(400, 100, Some(450)), (Some(450), false, 100));
+        // Exact boundary 400..500 out of 500 -> no more.
+        assert_eq!(totaled_window(400, 100, Some(500)), (Some(500), false, 100));
     }
 }
 

@@ -112,19 +112,18 @@ impl Loader {
             self.has_more = false;
             return Ok(vec![]);
         };
-        let (items, more) = match &pager {
+        let (items, more, advance) = match &pager {
             Pager::Paged(key) => {
-                let (items, _, cursor, more) = crate::paged::fetch_page(key, self.offset as usize, self.cursor.take()).await.map_err(SoneError::Parse)?;
-                self.cursor = cursor;
-                (items.iter().map(|v| crate::paged::playable_of(key, v)).collect(), more)
+                let p = crate::paged::fetch_page(key, self.offset as usize, self.cursor.take()).await.map_err(SoneError::Parse)?;
+                self.cursor = p.cursor;
+                (p.items.iter().map(|v| crate::paged::playable_of(key, v)).collect(), p.more, p.advance as u32)
             }
             _ => page(h, &pager, self.offset).await?,
         };
         self.pages += 1;
-        self.offset += items.len() as u32;
-        let n = items.len();
+        self.offset += advance;
         let (fresh, new_ids) = self.take(items, playable);
-        self.has_more = more && n > 0 && self.pages < MAX_PAGES && (!self.dedupe || new_ids > 0);
+        self.has_more = more && advance > 0 && self.pages < MAX_PAGES && (!self.dedupe || new_ids > 0);
         Ok(fresh)
     }
 
@@ -155,26 +154,28 @@ impl Loader {
     }
 }
 
-/// One page from `pager` at `offset`: its tracks and whether more follow.
-async fn page(h: &AppHandle, pager: &Pager, offset: u32) -> Result<(Vec<Value>, bool), SoneError> {
+/// One page from `pager` at `offset`: its tracks, whether more follow, and how far `offset` advances.
+async fn page(h: &AppHandle, pager: &Pager, offset: u32) -> Result<(Vec<Value>, bool, u32), SoneError> {
     let st = || h.state::<AppState>();
     match pager {
         Pager::Playlist(id) => {
             let p = library::get_playlist_tracks_page(st(), h.clone(), id.clone(), offset, PLAYLIST_PAGE, None, None).await?;
-            let more = offset as usize + p.items.len() < p.total_number_of_items as usize;
+            let advance = PLAYLIST_PAGE;
+            let more = (offset as usize + advance as usize) < p.total_number_of_items as usize;
             let items = p.items.into_iter().filter_map(|t| serde_json::to_value(t).ok()).collect();
-            Ok((items, more))
+            Ok((items, more, advance))
         }
         // (paged in by next_page, with its cursor)
-        Pager::Paged(_) => Ok((vec![], false)),
+        Pager::Paged(_) => Ok((vec![], false, 0)),
         Pager::Artist(id) => {
             let raw = pages::get_artist_top_tracks_all(st(), h.clone(), *id, offset, ARTIST_PAGE).await?;
             let items: Vec<Value> = raw["items"].as_array().cloned().unwrap_or_default().into_iter()
                 .map(|it| if it["data"].is_object() { it["data"].clone() } else { it })
                 .collect();
             // v2 has no total: a full page means there's probably more.
+            let advance = items.len() as u32;
             let more = items.len() >= ARTIST_PAGE as usize;
-            Ok((items, more))
+            Ok((items, more, advance))
         }
     }
 }
