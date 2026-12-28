@@ -1549,8 +1549,7 @@ impl TidalClient {
             user_id: Option<u64>,
         }
 
-        let parsed = serde_json::from_str::<RefreshResponse>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let parsed = parse_auth_reply::<RefreshResponse>(&body)?;
 
         let new_tokens = AuthTokens {
             access_token: parsed.access_token,
@@ -1728,8 +1727,7 @@ impl TidalClient {
             });
         }
 
-        serde_json::from_str::<DeviceAuthResponse>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))
+        parse_auth_reply::<DeviceAuthResponse>(&body)
     }
 
     pub async fn poll_device_token(
@@ -1773,8 +1771,7 @@ impl TidalClient {
             });
         }
 
-        let tokens = serde_json::from_str::<AuthTokens>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let tokens = parse_auth_reply::<AuthTokens>(&body)?;
 
         self.set_tokens(Some(tokens.clone()));
         Ok(Some(tokens))
@@ -1815,8 +1812,7 @@ impl TidalClient {
             });
         }
 
-        let tokens = serde_json::from_str::<AuthTokens>(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, body)))?;
+        let tokens = parse_auth_reply::<AuthTokens>(&body)?;
 
         self.set_tokens(Some(tokens.clone()));
         Ok(tokens)
@@ -7650,5 +7646,59 @@ mod concurrency_tests {
         cell.lock().await.set_tokens(None);
         assert!(matches!(stale.refresh_token().await, Err(SoneError::NotAuthenticated)));
         assert!(cell.lock().await.tokens.is_none());
+    }
+}
+
+/// Reads a sign-in reply. These carry login tokens, and serde quotes the value
+/// it rejects, so the error names a missing field or a position, never content.
+fn parse_auth_reply<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, SoneError> {
+    serde_json::from_str(body).map_err(|e| {
+        let message = e.to_string();
+        SoneError::Parse(if message.starts_with("missing field") {
+            message
+        } else {
+            format!(
+                "unexpected sign-in reply at line {} column {}",
+                e.line(),
+                e.column()
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+mod auth_reply_tests {
+    use super::*;
+
+    fn message(body: &str) -> String {
+        parse_auth_reply::<AuthTokens>(body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn unreadable_replies_never_show_the_tokens() {
+        for body in [
+            r#"{"access_token":"SECRET","expires_in":1,"token_type":"Bearer"}"#,
+            r#"{"access_token":"a","refresh_token":"b","expires_in":"SECRET","token_type":"Bearer"}"#,
+            r#""SECRET""#,
+            r#"{"access_token":"SECRET"#,
+            "SECRET",
+        ] {
+            let shown = message(body);
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_missing_field_is_named() {
+        assert_eq!(
+            message(r#"{"access_token":"a","expires_in":1,"token_type":"Bearer"}"#),
+            "Parse error: missing field `refresh_token` at line 1 column 57"
+        );
+    }
+
+    #[test]
+    fn a_readable_reply_is_returned() {
+        let body = r#"{"access_token":"a","refresh_token":"b","expires_in":1,"token_type":"Bearer"}"#;
+        assert_eq!(parse_auth_reply::<AuthTokens>(body).unwrap().refresh_token, "b");
     }
 }

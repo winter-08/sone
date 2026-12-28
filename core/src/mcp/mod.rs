@@ -28,10 +28,15 @@ pub(crate) async fn ensure_mcp_started(app: &crate::host::AppHandle) {
         return;
     }
     if settings.mcp_token.is_empty() {
-        settings.mcp_token = uuid::Uuid::new_v4().simple().to_string();
-        if let Err(e) = state.save_settings(&settings) {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        if let Err(e) = state.update_settings(|s| {
+            if s.mcp_token.is_empty() {
+                s.mcp_token = token.clone();
+            }
+        }) {
             log::warn!("Failed to persist MCP token: {e}");
         }
+        settings.mcp_token = token;
     }
 
     match start_server(app.clone(), settings.mcp_port, settings.mcp_token.clone()).await {

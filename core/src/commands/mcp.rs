@@ -53,7 +53,7 @@ pub async fn mcp_set_enabled(
     app_handle: crate::host::AppHandle,
     enabled: bool,
 ) -> Result<McpConnectionInfo, SoneError> {
-    let mut settings = state.load_settings().unwrap_or_default();
+    let mut settings = state.read_settings()?.unwrap_or_default();
 
     settings.mcp_enabled = enabled;
 
@@ -80,7 +80,10 @@ pub async fn mcp_set_enabled(
     }
     // Persist only after the server matches — a failed enable must not
     // stick across launches.
-    state.save_settings(&settings)?;
+    state.update_settings(|s| {
+        s.mcp_enabled = enabled;
+        s.mcp_token = settings.mcp_token;
+    })?;
 
     mcp_get_connection_info(state).await
 }
@@ -90,7 +93,7 @@ pub async fn mcp_regenerate_token(
     state: State<'_, AppState>,
     app_handle: crate::host::AppHandle,
 ) -> Result<McpConnectionInfo, SoneError> {
-    let old_settings = state.load_settings().unwrap_or_default();
+    let old_settings = state.read_settings()?.unwrap_or_default();
     let mut settings = old_settings.clone();
     settings.mcp_token = uuid::Uuid::new_v4().simple().to_string();
 
@@ -125,7 +128,7 @@ pub async fn mcp_regenerate_token(
             }
         }
     }
-    state.save_settings(&settings)?;
+    state.update_settings(|s| s.mcp_token = settings.mcp_token)?;
 
     mcp_get_connection_info(state).await
 }

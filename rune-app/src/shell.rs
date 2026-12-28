@@ -159,9 +159,7 @@ pub fn set_title_bar_mode(mode: TitleBarMode) {
     let st = crate::host().state::<AppState>();
     let save_decorations = |on: bool| {
         st.decorations.store(on, Ordering::Relaxed);
-        let mut settings = st.load_settings().unwrap_or_default();
-        settings.decorations = on;
-        if st.save_settings(&settings).is_err() {
+        if st.update_settings(|s| s.decorations = on).is_err() {
             interact::toast("Failed to update window decorations".into(), interact::Kind::Error);
         }
     };
