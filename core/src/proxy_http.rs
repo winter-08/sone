@@ -217,6 +217,13 @@ impl ProxiedHttp {
         Self::wrap(build_client(p, env))
     }
 
+    /// Direct, whatever proxy the developer's shell exports.
+    #[cfg(test)]
+    pub(crate) fn unproxied() -> Self {
+        let client = reqwest::Client::builder().no_proxy().build();
+        Self::wrap(client.map_err(|e| BlockReason::new(e.to_string())))
+    }
+
     /// A cell that can never hand out a client. Used where the settings do not
     /// even form a plan: the alternative — treating an unplannable proxy as
     /// `Direct` — is the silent downgrade this module exists to prevent.
