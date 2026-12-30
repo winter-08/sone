@@ -322,13 +322,6 @@ pub fn set_full_screen(on: bool) {
     FULL_SCREEN.store(on, Ordering::Relaxed);
 }
 
-/// Whether the main window is currently OS full screen, as confirmed by the window system
-/// (`Cx::is_full_screen`).
-#[allow(dead_code)]
-pub fn window_full_screen() -> bool {
-    WINDOW_FULL_SCREEN.load(Ordering::Relaxed)
-}
-
 /// For the video player's poll, which holds the window full screen: whether the window has left
 /// OS full screen from outside after entering it.
 pub fn full_screen_left() -> bool {
@@ -888,11 +881,11 @@ mod tests {
         assert!(!full_screen_left());
         // Compositor confirms full screen.
         sync_window_state(false, true);
-        assert!(window_full_screen());
+        assert!(WINDOW_FULL_SCREEN.load(Ordering::Relaxed));
         assert!(!full_screen_left());
         // Compositor exits full screen externally (e.g. WM shortcut).
         sync_window_state(false, false);
-        assert!(!window_full_screen());
+        assert!(!WINDOW_FULL_SCREEN.load(Ordering::Relaxed));
         assert!(full_screen_left());
         // Explicit exit clears tracking.
         put_full_screen(&mut tx, false);

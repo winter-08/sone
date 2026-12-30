@@ -65,7 +65,6 @@ pub fn host() -> &'static AppHandle {
 
 const WAKE_TICK: WakeKey = WakeKey::new(1);
 const WAKE_DEBOUNCE: WakeKey = WakeKey::new(2);
-const WAKE_HOVER: WakeKey = WakeKey::new(3);
 const WAKE_TOAST: WakeKey = WakeKey::new(4);
 const WAKE_VIDEO: WakeKey = WakeKey::new(5);
 const WAKE_FULL: WakeKey = WakeKey::new(6);
@@ -134,11 +133,8 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     shell::tick(s);
     coll::poll(s);
     data::nudge_due_retries();
-    // (Hover intent, the players' control fades and the lyric line only draw: off screen they
-    // wait, and catch up on the poll that showing the window runs.)
-    if let Some(next) = interact::tick_hover(s).filter(|_| s.shown) {
-        tx.wake_after_key(WAKE_HOVER, next);
-    }
+    // (The players' control fades and the lyric line only draw: off screen they wait, and catch
+    // up on the poll that showing the window runs.)
     interact::settle_create(s);
     if let Some(next) = interact::toast_tick() {
         tx.wake_after_key(WAKE_TOAST, next.min(Duration::from_millis(200)));
@@ -146,8 +142,6 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     interact::announce_track(tx);
     // The video player: open it for a new video, fade its controls when the pointer rests.
     let (video_changed, video_next) = video_ui::tick(s, tx);
-    // A queue row dragged to the drawer's edge scrolls the list.
-    let video_changed = queue_ui::tick(tx) | video_changed;
     if let Some(next) = video_next.filter(|_| s.shown) {
         tx.wake_after_key(WAKE_VIDEO, next + Duration::from_millis(5));
     }
@@ -170,7 +164,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     // (Home's carousel arrows change as a row reaches an end: home::version.)
     // (Toasts come and go under interact::toast_version, which no pane reads: only the toast layer,
     // outside the panes, draws them.)
-    let v = (state, ticks, data::version().wrapping_add(interact::version() << 40).wrapping_add(home::version() << 20).wrapping_add(interact::toast_version() << 52).wrapping_add(profile::version() << 30));
+    let v = (state, ticks, data::version().wrapping_add(interact::version() << 40).wrapping_add(home::version() << 20).wrapping_add(interact::toast_version() << 52));
     let mut changed = v != s.seen;
     if (state, ticks) != (s.seen.0, s.seen.1) {
         s.sync_controller();
@@ -298,7 +292,7 @@ fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {
     if shown {
         home::revalidate(s);
     } else {
-        for key in [WAKE_TICK, WAKE_HOVER, WAKE_VIDEO, WAKE_FULL, WAKE_PATH, WAKE_LYRIC] {
+        for key in [WAKE_TICK, WAKE_VIDEO, WAKE_FULL, WAKE_PATH, WAKE_LYRIC] {
             tx.cancel_wake(key);
         }
     }
@@ -349,6 +343,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::set_ambient(ui::hue(now_playing.0));
     theme::begin_themed();
     theme::set_blur_allowed(cx.blur_allowed() && !cx.system_reduced_transparency());
+    cover_video::note_renderer(cx);
     // The root fills the window, so its width is the window's.
     let shell = cx.layout_with("root", |r| views::Shell::for_width(r[2])).unwrap_or_else(|| views::Shell::for_width(initial_size().0));
     // Until the saved sign-in has been checked (about 0.6 s, the keyring among it), neither the
@@ -372,7 +367,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         // (an album page lays its animated cover over the still while it plays: cover_video.rs)
         let cover = (cover_video::on(), cover_video::showing(cover_video::Slot::Page));
-        pane(&views::page_key(s), (stores, &s.nav.filter, profile::version(), cover), || views::page(s, &s.ctl))
+        pane(&views::page_key(s), (stores, &s.nav.filter, cover), || views::page(s, &s.ctl))
     };
     let shell_in = (shell.sidebar_w.to_bits(), shell.drawer_docked, shell.drawer_w.to_bits(), shell.bar_source, shell.bar_badge, shell.drawer_cover.to_bits());
     // The header spans the page and the drawer, so the window controls stay in the top-right

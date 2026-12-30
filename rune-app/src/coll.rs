@@ -344,7 +344,6 @@ pub fn later(f: impl FnOnce(&mut App) + Send + 'static) {
 /// Applies what async work left for the window (main::poll), and reads the saved sorts once.
 pub fn poll(s: &mut App) {
     s.nav.coll.ensure_loaded();
-    crate::queue_ui::sync_sortable(s);
     let due: Vec<Later> = std::mem::take(&mut *LATER.lock().unwrap());
     for f in due {
         f(s);

@@ -190,36 +190,36 @@ pub fn page(s: &App) -> El {
     let playlists = p["publicPlaylists"].as_array().cloned().unwrap_or_default();
     if !playlists.is_empty() {
         // PlaylistsSection: every public playlist in a sideways-scrolling row, whole cards
-        // across the width, with arrows that move it a page at a time.
-        let w = (*s.nav.content_w).max(320.0);
-        let cols = ((w + CARD_GAP) / (MIN_CARD + CARD_GAP)).floor().clamp(2.0, 8.0);
-        let cw = ((w - (cols - 1.0) * CARD_GAP) / cols).floor();
-        let mut cards = row().key(CAROUSEL).w_full().gap(CARD_GAP).items_start().scroll_x().on_scroll_offset(note_carousel);
-        for (i, pl) in playlists.iter().enumerate() {
-            cards = cards.child(playlist_card(&format!("pf-pl-{i}"), pl, &name, cw));
+        // across the width, sharing `home::carousel_row`'s arrows and scroll tracking.
+        let cw = crate::home::carousel_card_width((*s.nav.content_w).max(320.0));
+        let cards = playlists
+            .iter()
+            .enumerate()
+            .map(|(i, pl)| playlist_card(&format!("pf-pl-{i}"), pl, &name, cw))
+            .collect();
+        let view_all = theme::focusable(row().key("pf-view-all").role("button").label("View all"))
+            .h(30.0)
+            .px(12.0)
+            .radius(15.0)
+            .items_center()
+            .hover(white(0.06))
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App| views::go(s, Page::ProfilePlaylists))
+            .child(text("View all").font(t(13.0, 700.0)).color(white(0.6)).a11y_hidden());
+        if let Some(row_el) = crate::home::carousel_row(
+            "pf-playlists",
+            Some(heading("Public playlists", theme::SECTION)),
+            Some(view_all),
+            crate::home::CarouselArrows {
+                prev_key: Some("pf-pl-prev"),
+                next_key: Some("pf-pl-next"),
+                prev_label: Some("Previous playlists"),
+                next_label: Some("Next playlists"),
+            },
+            cards,
+        ) {
+            page = page.child(row_el);
         }
-        let (back, fwd) = carousel_ways();
-        let arrow = |key: &'static str, label: &'static str, g: G, dir: f32, can: bool| {
-            let b = theme::focusable(el().key(key).role("button").label(label)).size(32.0, 32.0).radius(16.0).items_center().justify_center();
-            let b = if can {
-                b.fill(white(0.08)).hover(white(0.14)).press_scale(0.92).cursor(rune::Cursor::Pointer).on_press(move |_: &mut App, tx: &mut Tx| {
-                    if let Some(p) = *CAROUSEL_AT.lock().unwrap() {
-                        tx.scroll_to(CAROUSEL, (p.offset[0] + dir * (p.viewport[0] + CARD_GAP)).clamp(0.0, p.max[0].max(0.0)), 0.0);
-                    }
-                })
-            } else {
-                b.disabled(true)
-            };
-            b.child(glyph(g, 18.0, if can { white(0.9) } else { white(0.3) }))
-        };
-        page = page.child(col().w_full().gap(14.0)
-            .child(row().w_full().gap(8.0).items_center().child(heading("Public playlists", theme::SECTION)).child(spacer())
-                .child(arrow("pf-pl-prev", "Previous playlists", G::Back, -1.0, back))
-                .child(arrow("pf-pl-next", "Next playlists", G::Forward, 1.0, fwd))
-                .child(theme::focusable(row().key("pf-view-all").role("button").label("View all")).h(30.0).px(12.0).radius(15.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                    .on_press(|s: &mut App| views::go(s, Page::ProfilePlaylists))
-                    .child(text("View all").font(t(13.0, 700.0)).color(white(0.6)).a11y_hidden())))
-            .child(cards));
     }
     let (_, socials) = split_links(p["externalLinks"].as_array().map(Vec::as_slice).unwrap_or(&[]));
     if !socials.is_empty() {
@@ -237,44 +237,6 @@ pub fn page(s: &App) -> El {
         page = page.child(col().gap(14.0).child(heading("Social", theme::SECTION)).child(list));
     }
     page
-}
-
-const CAROUSEL: &str = "pf-playlists";
-const CARD_GAP: f32 = 16.0;
-const MIN_CARD: f32 = 170.0;
-/// Where the public playlists' row is scrolled, as its last layout reported.
-static CAROUSEL_AT: Mutex<Option<rune::ScrollPos>> = Mutex::new(None);
-
-fn ways(p: &rune::ScrollPos) -> (bool, bool) {
-    (p.offset[0] > 10.0, p.offset[0] < p.max[0] - 10.0)
-}
-
-/// Which ways the row can move (React starts with right enabled, left not).
-fn carousel_ways() -> (bool, bool) {
-    CAROUSEL_AT.lock().unwrap().as_ref().map(ways).unwrap_or((false, true))
-}
-
-/// Changes whenever the row's arrows should change: an input of the page region only, so
-/// the sidebar and the drawer don't rebuild for it.
-static ARROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn version() -> u64 {
-    ARROWS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// After Log out: the next account's row starts at its beginning.
-pub fn reset_after_logout() {
-    if CAROUSEL_AT.lock().unwrap().take().is_some() {
-        ARROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// The row scrolled or laid out: the page builds again only when an arrow's state changes.
-fn note_carousel(p: rune::ScrollPos) {
-    let was = CAROUSEL_AT.lock().unwrap().replace(p);
-    if was.as_ref().map(ways) != Some(ways(&p)) {
-        ARROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 /// A header action: a 22 pt icon over its caption (ProfilePage HeaderAction).

@@ -1344,12 +1344,6 @@ fn open_sub(s: &mut App, which: Which) {
     }
 }
 
-/// Backwards-compatible stub: `rune_kit::Menu` handles submenu hover-intent natively via
-/// `AimMoveIntent` safe triangles without polling timers.
-pub fn tick_hover(_s: &mut App) -> Option<Duration> {
-    None
-}
-
 fn playlists() -> Vec<Value> {
     data::peek(&Key::AllPlaylists).map(|v| v["items"].as_array().cloned().unwrap_or_default()).unwrap_or_default()
 }

@@ -2168,8 +2168,8 @@ pub fn dialog(s: &App) -> Option<El> {
 }
 
 /// The play queue panel (React QueuePanel).
-pub fn queue_panel(v: &View) -> El {
-    crate::queue_ui::panel(v)
+pub fn queue_panel(s: &App, v: &View) -> El {
+    crate::queue_ui::panel(s, v)
 }
 
 fn toggle_drawer(s: &mut App, tab: Drawer) {
@@ -2218,7 +2218,7 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
     .build(&kit);
     took_loading();
     let body = match tab {
-        Drawer::Queue => queue_panel(v),
+        Drawer::Queue => queue_panel(s, v),
         Drawer::Lyrics => lyrics(s, v, drawer_h),
         Drawer::Suggested => suggested(v),
         Drawer::Credits => credits(v),
@@ -2290,11 +2290,8 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
     let lyrics_tab = tab == Drawer::Lyrics;
     let queue_tab = tab == Drawer::Queue;
     let scroller = if lyrics_tab { scroller.scroll_edge_fade(36.0) } else { scroller };
-    // (the queue's drag scrolls the viewport at its edges: queue_ui::tick; lyrics measures the
-    // viewport so its custom scroll spring can centre each line cleanly)
-    let scroller = if queue_tab {
-        scroller.on_layout_tx(|_: &mut App, r, tx: &mut Tx| { crate::queue_ui::note_viewport(r); tx.live_only(); })
-    } else if lyrics_tab {
+    // Lyrics measures the viewport so its custom scroll spring can centre each line cleanly.
+    let scroller = if lyrics_tab {
         scroller.on_layout_tx(|_: &mut App, r, tx: &mut Tx| { note_lyrics_viewport(r); tx.live_only(); })
     } else {
         scroller
@@ -2304,8 +2301,6 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
         .chain_scroll_offset(move |p| {
             if lyrics_tab {
                 watch_lyrics_scroll(p);
-            } else if queue_tab {
-                crate::queue_ui::note_scroll(p);
             }
         })
         .labelled_by(match tab { Drawer::Queue => "dr-queue", Drawer::Suggested => "dr-suggested", Drawer::Lyrics => "dr-lyrics", Drawer::Credits => "dr-credits" })

@@ -201,14 +201,6 @@ pub fn switch<S: 'static>(key: &str, label: &str, checked: bool, on_toggle: impl
         .build(&kit)
 }
 
-/// A radio button's ring, with the accent dot when it's the chosen one. Decorative, as
-/// [`switch_mark`].
-#[allow(dead_code)]
-pub fn radio_mark(on: bool) -> El {
-    let ring = el().size(18.0, 18.0).radius(9.0).border(1.5, if on { theme::accent() } else { white(0.35) }).items_center().justify_center().a11y_hidden();
-    if on { ring.child(el().size(8.0, 8.0).radius(4.0).fill(theme::accent())) } else { ring }
-}
-
 /// Interactive `rune_kit::RadioGroup` themed via [`theme::current_kit`].
 #[allow(dead_code)]
 pub fn radio_group(key: &str, label: &str, items: impl IntoIterator<Item = rune_kit::RadioItem>) -> El {

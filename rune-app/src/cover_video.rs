@@ -207,7 +207,6 @@ fn adapters_are_software(adapters: &[AdapterInfo]) -> bool {
 /// Captures Rune's active GPU adapter and render tier from `Cx` so [`software_renderer`] and the
 /// default animated-cover setting reflect the real renderer without env-var or `/dev/dri`
 /// heuristics. Safe to call every frame from `main::view`.
-#[allow(dead_code)] // Wired from `main::view` during Phase 2 integration.
 pub fn note_renderer<S>(cx: &Cx<S>) {
     let adapter = cx.gpu_adapter_info();
     let tier = cx.render_tier();

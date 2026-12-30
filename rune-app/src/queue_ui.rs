@@ -14,11 +14,10 @@ use crate::interact::{self, Anchor, Fav, Say};
 use crate::theme::{self, accent};
 use crate::ui::{self, t, white};
 use crate::views::{self, Page};
-use rune::{El, Tracked, Tx, col, el, row, spacer, text};
+use rune::{El, col, el, row, spacer, text};
 use rune_kit::{AutoScrollConfig, SortableItem, SortableList, SortableMove, SortableState};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::rc::Rc;
 
 /// A row and the gap under it.
@@ -35,49 +34,6 @@ pub fn default_sortable_state() -> SortableState {
             .max_speed(840.0)
             .min_speed(60.0),
     )
-}
-
-thread_local! {
-    /// Snapshot of `App.nav.coll.queue_sort` for `panel(v)` (which doesn't take `&App`);
-    /// `Tracked`, so the drawer's region rebuilds as drag or keyboard-lift state changes.
-    static SORT_SNAPSHOT: RefCell<Tracked<SortableState>> = RefCell::new(Tracked::new(default_sortable_state()));
-    /// Set whenever `sync_sortable` observes a `queue_sort` change so `tick()` tells `main::poll`
-    /// to redraw even while playback is paused.
-    static SORT_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn sortable_snapshot() -> SortableState {
-    SORT_SNAPSHOT.with_borrow(|s| (**s).clone())
-}
-
-/// Keeps `SORT_SNAPSHOT` in sync with `s.nav.coll.queue_sort`; returns `true` when it changed.
-pub(crate) fn sync_sortable(s: &App) -> bool {
-    let cur = Tracked::untracked(&s.nav.coll.queue_sort);
-    let changed = SORT_SNAPSHOT.with_borrow_mut(|snap| {
-        if *Tracked::untracked(snap) != *cur {
-            **snap = cur.clone();
-            true
-        } else {
-            false
-        }
-    });
-    if changed {
-        SORT_DIRTY.with(|d| d.set(true));
-    }
-    changed
-}
-
-/// Backwards-compatible stub: `SortableList` reads viewport bounds via `watch_scroll_viewport`.
-pub fn note_viewport(_r: [f32; 4]) {}
-
-/// Backwards-compatible stub: `SortableList` reads scroll offsets via `watch_scroll_viewport`.
-pub fn note_scroll(_p: rune::ScrollPos) {}
-
-/// Reports whether `sync_sortable` observed a `SortableState` change since the last poll so
-/// `main::poll` never drops a drawer redraw while playback is paused (removable once `views.rs`
-/// switches to `panel_with(s, v)`).
-pub fn tick(_tx: &mut Tx) -> bool {
-    SORT_DIRTY.with(|d| d.replace(false))
 }
 
 /// The source types a "Playing from" link can open (isNavigableSource).
@@ -105,7 +61,6 @@ pub fn request_nav(p: Option<Page>) {
 
 /// From the main window's poll.
 pub fn apply_nav(s: &mut App) {
-    sync_sortable(s);
     let p = NAV.lock().unwrap().take();
     if let Some(p) = p {
         views::go(s, p);
@@ -157,20 +112,10 @@ fn next_up_from(src: Option<&Source>, key: &str) -> El {
     r.role("heading").label(format!("Next up from {}", src.name))
 }
 
-/// The queue tab.
-pub fn panel(v: &View) -> El {
-    let sort_state = sortable_snapshot();
-    panel_with_state(v, &sort_state)
-}
-
-/// The queue tab reading `SortableState` directly from `s` (available for integration cleanup).
-#[allow(dead_code)]
-pub fn panel_with(s: &App, v: &View) -> El {
-    let sort_state = (*s.nav.coll.queue_sort).clone();
-    panel_with_state(v, &sort_state)
-}
-
-fn panel_with_state(v: &View, sort_state: &SortableState) -> El {
+/// The queue tab, reading `s.nav.coll.queue_sort` directly so `pane("drawer")` tracks drag and
+/// keyboard-reorder updates synchronously.
+pub fn panel(s: &App, v: &View) -> El {
+    let sort_state = &*s.nav.coll.queue_sort;
     let mut c = col().w_full().gap(24.0);
     if !v.history.is_empty() {
         let mut list = col().w_full().gap(2.0);
@@ -247,14 +192,11 @@ fn upcoming(v: &View, sort_state: &SortableState) -> El {
     let (keys, view) = (items.clone(), Rc::new(v.clone()));
     let dragging_id = sort_state.dragging_id().map(str::to_owned);
     let kit = theme::current_kit();
-    let list = SortableList::<App>::new("qp-rows")
+    SortableList::<App>::new("qp-rows")
         .label("Play queue")
         .gap(GAP)
         .scroll_viewport_key("drawer-scroll")
-        .state(sort_state, |s: &mut App| {
-            sync_sortable(s);
-            &mut *s.nav.coll.queue_sort
-        })
+        .state(sort_state, |s: &mut App| &mut *s.nav.coll.queue_sort)
         .virtual_rows(
             count,
             ROW_H,
@@ -279,15 +221,12 @@ fn upcoming(v: &View, sort_state: &SortableState) -> El {
         )
         .virtual_draggable(move |_: &App, vi| !(divider && vi == mc))
         .virtual_rows_version(keys_version)
-        .on_drag_start(|s: &mut App| { sync_sortable(s); })
-        .on_move(move |s: &mut App, mv: SortableMove| {
-            sync_sortable(s);
+        .on_move(move |_: &mut App, mv: SortableMove| {
             if let Some(to) = virtual_move_to_upcoming(mv.from_index, mv.to_index, len, mc, divider) {
                 controller::send(Cmd::MoveQueued { qid: mv.item_id, to });
             }
         })
-        .build(&kit);
-    col().w_full().on_focus_within_change(|s: &mut App, _, _| { sync_sortable(s); }).child(list)
+        .build(&kit)
 }
 
 fn queued_item(v: &View, item: &QItem, dragging_id: Option<&str>) -> SortableItem {

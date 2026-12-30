@@ -302,7 +302,6 @@ fn reset_after_logout(s: &mut App) {
     crate::data::clear();
     crate::interact::reset_favorites();
     crate::home::reset_after_logout();
-    crate::profile::reset_after_logout();
     crate::proxy_banner::reset_after_logout();
     let fresh = Nav::default();
     let n = &mut s.nav;
