@@ -49,7 +49,7 @@ mod video_ui;
 mod views;
 mod viewall;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tracked, Tx, col, el, row};
+use rune::{AppSpec, BlurPolicy, Cx, El, Key, KeyEvent, Tracked, Tx, WakeKey, col, el, row};
 use sone_core::host::{AppHandle, Listener};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -63,10 +63,17 @@ pub fn host() -> &'static AppHandle {
     HOST.get().expect("backend host not started")
 }
 
+const WAKE_TICK: WakeKey = WakeKey::new(1);
+const WAKE_DEBOUNCE: WakeKey = WakeKey::new(2);
+const WAKE_HOVER: WakeKey = WakeKey::new(3);
+const WAKE_TOAST: WakeKey = WakeKey::new(4);
+const WAKE_VIDEO: WakeKey = WakeKey::new(5);
+const WAKE_FULL: WakeKey = WakeKey::new(6);
+const WAKE_PATH: WakeKey = WakeKey::new(7);
+const WAKE_LYRIC: WakeKey = WakeKey::new(8);
+
 pub struct App {
     seen: (u64, u64, u64),
-    /// When the 200 ms tick's next wake is due (Rune's clock).
-    tick_at: f64,
     /// The window is on screen (`on_visibility`); off it, nothing wakes the poll just to draw.
     shown: bool,
     pub nav: views::Nav,
@@ -80,7 +87,7 @@ pub struct App {
 
 impl App {
     fn new() -> App {
-        let mut app = App { seen: (0, 0, 0), tick_at: 0.0, shown: true, nav: views::Nav::default(), ctl: Tracked::default(), pos: Tracked::new(0.0) };
+        let mut app = App { seen: (0, 0, 0), shown: true, nav: views::Nav::default(), ctl: Tracked::default(), pos: Tracked::new(0.0) };
         app.sync_controller();
         app
     }
@@ -98,15 +105,13 @@ impl App {
     }
 }
 
-fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     perf::poll_ran();
-    // One 200 ms tick, asked for again only by the poll it wakes. Rune keeps every distinct
-    // deadline, so a fresh wake_after from every poll (frames and input poll too) starts
-    // another endless chain each time, and they pile up to a poll per frame interval. It only
-    // serves drawing, so it stops while the window is off screen (on_visibility restarts it).
-    if t >= s.tick_at && s.shown {
-        s.tick_at = t + 0.2;
-        tx.wake_after(Duration::from_millis(200));
+    // One 200 ms tick, deduplicated by `WakeKey` so polls triggered by frames or input replace
+    // the pending deadline instead of piling up chains. It only serves drawing, so it stops
+    // while the window is off screen (`on_visibility` cancels it and restarts on show).
+    if s.shown {
+        tx.wake_after_key(WAKE_TICK, Duration::from_millis(200));
     }
     if s.nav.suggest_due.is_some_and(|t| std::time::Instant::now() >= t) {
         s.nav.suggest_due = None;
@@ -117,7 +122,7 @@ fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     }
     views::flush_settings(s);
     if s.nav.suggest_due.is_some() || settings::due(s) {
-        tx.wake_after(Duration::from_millis(50));
+        tx.wake_after_key(WAKE_DEBOUNCE, Duration::from_millis(50));
     }
     // menus and favourites (interact.rs): favourite ids once signed in, async results, toasts
     if controller::signed_in() {
@@ -132,11 +137,11 @@ fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     // (Hover intent, the players' control fades and the lyric line only draw: off screen they
     // wait, and catch up on the poll that showing the window runs.)
     if let Some(next) = interact::tick_hover(s).filter(|_| s.shown) {
-        tx.wake_after(next);
+        tx.wake_after_key(WAKE_HOVER, next);
     }
     interact::settle_create(s);
     if let Some(next) = interact::toast_tick() {
-        tx.wake_after(next.min(Duration::from_millis(200)));
+        tx.wake_after_key(WAKE_TOAST, next.min(Duration::from_millis(200)));
     }
     interact::announce_track(tx);
     // The video player: open it for a new video, fade its controls when the pointer rests.
@@ -144,17 +149,17 @@ fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     // A queue row dragged to the drawer's edge scrolls the list.
     let video_changed = queue_ui::tick(tx) | video_changed;
     if let Some(next) = video_next.filter(|_| s.shown) {
-        tx.wake_after(next + Duration::from_millis(5));
+        tx.wake_after_key(WAKE_VIDEO, next + Duration::from_millis(5));
     }
     // The full-screen player: closes with nothing playing, follows MPRIS, fades its controls.
     let (full_changed, full_next) = full_ui::tick(s, tx);
     if let Some(next) = full_next.filter(|_| s.shown) {
-        tx.wake_after(next + Duration::from_millis(5));
+        tx.wake_after_key(WAKE_FULL, next + Duration::from_millis(5));
     }
     // The signal path panel's 2 s probe while it's open.
     let (path_changed, path_next) = signal_path::tick();
     if let Some(next) = path_next.filter(|_| s.shown) {
-        tx.wake_after(next);
+        tx.wake_after_key(WAKE_PATH, next);
     }
     // A space press that toggled playback under the open player lands without the pause shrink.
     if fx::follow(s.nav.full.open, controller::clock().1) {
@@ -205,7 +210,7 @@ fn lyric_tick(s: &mut App, tx: &mut Tx) -> bool {
     let (pos, playing) = controller::clock();
     let (line, next) = views::lyric_at(&lines, pos);
     if playing && s.shown && let Some(at) = next {
-        tx.wake_after(Duration::from_secs_f64((at - pos).max(0.0) + 0.005));
+        tx.wake_after_key(WAKE_LYRIC, Duration::from_secs_f64((at - pos).max(0.0) + 0.005));
     }
     let mut moved = false;
     if !drawer {
@@ -267,22 +272,12 @@ fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     if keys::editing().is_some() && keys::on_key(s, e, tx) {
         return true;
     }
-    // a context menu is the top Escape layer (React dismissStack), then the full-screen or
-    // the video player (never open together)
-    if matches!(e.key, Key::Escape) && (interact::on_escape(s) || coll::on_escape(s) || full_ui::on_escape(s) || video_ui::on_escape(s, tx)) {
-        return true;
-    }
-    // a dialog over Settings, the profile editor or the sign-in help closes before what's under it
-    if matches!(e.key, Key::Escape) && settings::on_escape(s) {
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && (s.nav.menu_open || s.nav.settings_open) {
-        if s.nav.menu_open { s.nav.menu_open = false } else { s.nav.settings_open = false }
-        return true;
-    }
-    // the now-playing drawer is the last Escape layer (NowPlayingDrawer useEscapeDismiss)
-    if matches!(e.key, Key::Escape) && Tracked::untracked(&s.nav.drawer).is_some() {
-        *s.nav.drawer = None;
+    // Modal dialogs/menus, the full-screen and video players, inline settings sub-prompts, and
+    // the now-playing drawer handle Escape declaratively via El::modal / El::on_escape in exact
+    // tree stacking order; keep a fallback for any remaining non-modal layer (e.g. sign-in help).
+    if matches!(e.key, Key::Escape)
+        && (interact::on_escape(s) || coll::on_escape(s) || settings::on_escape(s))
+    {
         return true;
     }
     // the bound shortcuts (keys.rs): Space, Ctrl+K, Alt+S, … as the user set them
@@ -294,7 +289,7 @@ fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
 /// players' fades wait), the controller stops its position poll unless the miniplayer shows the
 /// clock, and toasts hold their time. Showing the window draws a frame, whose poll restarts the
 /// tick and catches the rest up.
-fn on_visibility(s: &mut App, shown: bool, _: &mut Tx) {
+fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {
     log::info!("[rune] main window {}", if shown { "on screen" } else { "off screen" });
     s.shown = shown;
     cover_video::set_shown(shown);
@@ -302,6 +297,10 @@ fn on_visibility(s: &mut App, shown: bool, _: &mut Tx) {
     interact::hold_toasts(!shown);
     if shown {
         home::revalidate(s);
+    } else {
+        for key in [WAKE_TICK, WAKE_HOVER, WAKE_VIDEO, WAKE_FULL, WAKE_PATH, WAKE_LYRIC] {
+            tx.cancel_wake(key);
+        }
     }
 }
 
@@ -366,7 +365,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The panes are regions: each builds again only when something it read changed (a `Tracked`
     // field of `App`), or its inputs did (the window's width bands, the stores outside `App`).
     // A clock tick changes only `pos`, which only the player bar reads.
-    let header = pane("header", (&s.nav.search, theme::version(), profile::avatar()), || views::header(s));
+    let header = pane("header", (&s.nav.search, s.nav.menu_open, theme::version(), profile::avatar()), || views::header(s));
     // Settings reads the backend's settings directly, so it builds every time.
     let page = if *Tracked::untracked(&s.nav.page) == views::Page::Settings {
         views::page(s, &s.ctl)
@@ -377,8 +376,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let shell_in = (shell.sidebar_w.to_bits(), shell.drawer_docked, shell.drawer_w.to_bits(), shell.bar_source, shell.bar_badge, shell.drawer_cover.to_bits());
     // The header spans the page and the drawer, so the window controls stay in the top-right
-    // corner; the drawer sits beside the page below it, or over the page's right edge.
-    let mut content = row().grow(1.0).min_h(0.0).w_full().child(page);
+    // corner; the drawer sits beside the page below it, or over the page's right edge (scoped
+    // via `modal_scope("content")` when undocked).
+    let mut content = row().key("content").grow(1.0).min_h(0.0).w_full().child(page);
     if s.nav.drawer.is_some() {
         // (its colour wash can come from the cover's pixels, which land without a state change)
         let tinted = crate::art::cover_color(Tracked::untracked(&s.ctl).cover.as_deref()).is_some();
@@ -408,7 +408,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(d);
     }
     if let Some(m) = views::settings_modal(s) {
-        root = root.child(m);
+        root = root.child(m.on_escape(|s: &mut App, _| {
+            if !settings::on_escape(s) {
+                s.nav.settings_open = false;
+            }
+        }));
     }
     if let Some(d) = profile::edit_dialog(s) {
         root = root.child(d);
@@ -423,7 +427,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let win_h = cx.layout_with("root", |r| r[3].round()).unwrap_or(initial_size().1);
     animated_covers(s, &v, cx, shell, (win_w, win_h));
     if let Some(p) = theme::dark(|| full_ui::overlay(s, &v, (win_w, win_h))) {
-        root = root.child(p);
+        root = root.child(p.on_escape(|s: &mut App, _| {
+            full_ui::on_escape(s);
+        }));
     }
     // (the quality badge's panel opens from the bar and from the full-screen player, over both)
     if let Some(p) = signal_path::overlay(&v) {
@@ -440,7 +446,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
     }
     if let Some(p) = theme::dark(|| video_ui::overlay(s, &v)) {
-        root = root.child(p);
+        root = root.child(p.on_escape(|s: &mut App, tx| {
+            video_ui::on_escape(s, tx);
+        }));
     }
     if video_up {
         for o in interact::overlay(s) {
@@ -569,6 +577,7 @@ fn main() {
     // closing hides to the tray when Close to tray is on (keep_running), else quits; links and
     // second launches raise the window.
     let mut app = rune::App::new(spec)
+        .blur_policy(BlurPolicy::Auto)
         .on_visibility(on_visibility)
         .window_options(shell::window_options())
         .keep_running()

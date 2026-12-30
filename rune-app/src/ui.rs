@@ -188,11 +188,36 @@ pub fn switch_mark(on: bool) -> El {
         .child(el().absolute(if on { 18.0 } else { 2.0 }, 2.0).size(16.0, 16.0).radius(8.0).fill(if on && theme::fg_lightness() < 0.5 { theme::ink() } else { white(0.98) }))
 }
 
+/// Interactive `rune_kit::Switch` themed via [`theme::current_kit`], for standalone switches
+/// that own their own accessibility role (`switch`) and focus stop.
+#[allow(dead_code)]
+pub fn switch<S: 'static>(key: &str, label: &str, checked: bool, on_toggle: impl Fn(&mut S) + 'static) -> El {
+    let kit = theme::current_kit();
+    rune_kit::Switch::new(checked)
+        .key(key)
+        .label(label)
+        .flat()
+        .on_toggle(on_toggle)
+        .build(&kit)
+}
+
 /// A radio button's ring, with the accent dot when it's the chosen one. Decorative, as
 /// [`switch_mark`].
+#[allow(dead_code)]
 pub fn radio_mark(on: bool) -> El {
     let ring = el().size(18.0, 18.0).radius(9.0).border(1.5, if on { theme::accent() } else { white(0.35) }).items_center().justify_center().a11y_hidden();
     if on { ring.child(el().size(8.0, 8.0).radius(4.0).fill(theme::accent())) } else { ring }
+}
+
+/// Interactive `rune_kit::RadioGroup` themed via [`theme::current_kit`].
+#[allow(dead_code)]
+pub fn radio_group(key: &str, label: &str, items: impl IntoIterator<Item = rune_kit::RadioItem>) -> El {
+    let kit = theme::current_kit();
+    let mut group = rune_kit::RadioGroup::new().key(key).label(label).hide_label();
+    for item in items {
+        group = group.item(item);
+    }
+    group.build(&kit)
 }
 
 /// One muted line where a list or page has nothing to show.
@@ -200,31 +225,42 @@ pub fn empty(msg: &str) -> El {
     text(msg.to_string()).font(t(13.0, 500.0)).color(white(theme::TEXT_MUTED))
 }
 
-/// A horizontal slider: thin track filled to `frac`, 24 pt hit height. `set` gets 0..1.
+fn slider_size(h: f32) -> rune_kit::ControlSize {
+    if h <= 3.0 {
+        rune_kit::ControlSize::Mini
+    } else if h >= 5.0 {
+        rune_kit::ControlSize::Large
+    } else {
+        rune_kit::ControlSize::Regular
+    }
+}
+
+/// A horizontal slider backed by [`rune_kit::Slider`] (knobless bar, themed via
+/// [`theme::current_kit`]). `set` receives 0..=1.
 pub fn slider<S: 'static>(key: &str, label: &str, w: f32, h: f32, frac: f32, value: (f64, f64), set: fn(f32) -> Cmd) -> El {
-    let frac = frac.clamp(0.0, 1.0);
-    col()
-        .key(key.to_string())
-        .role("slider")
+    let max = value.1.max(0.0) as f32;
+    let (hi, cur) = if max > 0.0 {
+        (max, (value.0 as f32).clamp(0.0, max))
+    } else {
+        (1.0, frac.clamp(0.0, 1.0))
+    };
+    let kit = theme::current_kit();
+    let mut s = rune_kit::Slider::new(key, cur)
+        .range(0.0..=hi)
+        .knobless()
         .label(label)
-        .range_value(value.0, 0.0, value.1)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, white(0.6))
-        .on_step(move |_: &mut S, dir, _| send(set((frac + dir as f32 * 0.03).clamp(0.0, 1.0))))
-        .on_drag(move |_: &mut S, d, tx| {
+        .hide_label()
+        .control_size(slider_size(h))
+        .keyboard_step(hi * 0.03)
+        .on_change_tx(move |_: &mut S, val, _done, tx| {
             // the fill follows the pointer exactly; a click or a key glides (see main::poll)
             DRAG_AT.with(|t| t.set(Some(std::time::Instant::now())));
             tx.instant();
-            send(set((d.x / d.w).clamp(0.0, 1.0)))
-        })
-        .cursor(rune::Cursor::Pointer)
-        .w(w)
-        .h(24.0)
-        .justify_center()
-        // The fill glides on a short spring when a seek, a click or a new track moves it; the
-        // playback clock's once-a-second ticks land at once (main::poll), so playing draws one
-        // frame a second instead of running a spring all the time.
-        .child(el().w_full().h(h).radius(h / 2.0).fill(white(0.18)).child(el().absolute(0.0, 0.0).h(h).w_frac(frac).radius(h / 2.0).fill(white(0.9)).motion(Spring::new(0.12, 0.0))))
+            let f = if hi > 0.0 { (val / hi).clamp(0.0, 1.0) } else { 0.0 };
+            send(set(f));
+        });
+    s = if w >= 4096.0 { s.fill() } else { s.width(w) };
+    s.build(&kit)
 }
 
 thread_local! {
@@ -237,23 +273,44 @@ pub fn dragging() -> bool {
 }
 
 pub fn seek<S: 'static>(v: &View, key: &str, w: f32, h: f32) -> El {
-    let frac = if v.duration > 0.0 { (v.position / v.duration) as f32 } else { 0.0 };
-    let s = slider::<S>(key, "Position", w, h, frac, (v.position, v.duration.max(0.0)), Cmd::SeekFraction);
+    let max = v.duration.max(0.0) as f32;
+    let cur = if max > 0.0 { (v.position as f32).clamp(0.0, max) } else { 0.0 };
+    let kit = theme::current_kit();
+    let mut s = rune_kit::Slider::new(key, cur)
+        .range(0.0..=max)
+        .knobless()
+        .label("Position")
+        .hide_label()
+        .control_size(slider_size(h))
+        .keyboard_step(if max > 0.0 { max * 0.03 } else { 0.0 });
+    s = if w >= 4096.0 { s.fill() } else { s.width(w) };
     // A video's scrubber seeks as it's dragged (VideoProgressScrubber); a track's only previews
     // the time under the pointer and seeks once, on release (useProgressScrub).
     if v.video.is_some() {
-        return s;
+        s = s.on_change_tx(move |_: &mut S, val, _done, tx| {
+            DRAG_AT.with(|t| t.set(Some(std::time::Instant::now())));
+            tx.instant();
+            if max > 0.0 {
+                send(Cmd::SeekFraction((val / max).clamp(0.0, 1.0)));
+            }
+        });
+    } else {
+        s = s
+            .on_change_tx(move |_: &mut S, val, done, tx| {
+                DRAG_AT.with(|t| t.set(Some(std::time::Instant::now())));
+                tx.instant();
+                if max > 0.0 {
+                    let f = (val / max).clamp(0.0, 1.0);
+                    if done {
+                        send(Cmd::SeekFraction(f));
+                    } else {
+                        crate::controller::scrub(f);
+                    }
+                }
+            })
+            .on_cancel(|_: &mut S| crate::controller::end_scrub());
     }
-    s.on_drag(move |_: &mut S, d, tx| {
-        DRAG_AT.with(|t| t.set(Some(std::time::Instant::now())));
-        tx.instant();
-        let f = (d.x / d.w).clamp(0.0, 1.0);
-        match d.phase {
-            rune::Phase::Up if d.cancelled() => crate::controller::end_scrub(),
-            rune::Phase::Up => send(Cmd::SeekFraction(f)),
-            _ => crate::controller::scrub(f),
-        }
-    })
+    s.build(&kit)
 }
 
 /// VolumeSlider: the speaker (muted, below half, above) and the slider. With something playing
@@ -273,10 +330,20 @@ pub fn volume<S: 'static>(v: &View, key: &str, w: f32) -> El {
     } else {
         mark
     };
-    let mut slide = slider::<S>(key, "Volume", w, 4.0, level, (level as f64, 1.0), Cmd::SetVolume);
-    if locked {
-        slide = unavailable(slide).on_step(|_: &mut S, _, _| {}).on_drag(|_: &mut S, _, _| {});
-    }
+    let slide = if locked {
+        let kit = theme::current_kit();
+        rune_kit::Slider::new(key, level)
+            .range(0.0..=1.0)
+            .knobless()
+            .label("Volume")
+            .hide_label()
+            .control_size(slider_size(4.0))
+            .width(w)
+            .disabled(true)
+            .build(&kit)
+    } else {
+        slider::<S>(key, "Volume", w, 4.0, level, (level as f64, 1.0), Cmd::SetVolume)
+    };
     let vol = v.volume;
     let r = row().gap(8.0).items_center().child(speaker).child(slide);
     if locked {
@@ -294,14 +361,13 @@ pub fn volume<S: 'static>(v: &View, key: &str, w: f32) -> El {
 
 thread_local! {
     /// The bar's duration shows the time left instead (a press on it toggles, as in React).
-    /// Never dropped (see `signal_path::PANEL`).
-    static TIME_LEFT: std::cell::RefCell<std::mem::ManuallyDrop<rune::Tracked<bool>>> = std::cell::RefCell::new(std::mem::ManuallyDrop::new(rune::Tracked::new(false)));
+    static TIME_LEFT: std::cell::RefCell<rune::Tracked<bool>> = std::cell::RefCell::new(rune::Tracked::new(false));
 }
 
 /// The duration under the seek bar, or the time left (`-m:ss`) once pressed; a button only
 /// while something plays.
 pub fn duration_label<S: 'static>(v: &View, key: &str, font: TextStyle, w: f32) -> El {
-    let left = TIME_LEFT.with_borrow(|t| ***t);
+    let left = TIME_LEFT.with_borrow(|t| **t);
     let s = if v.current.is_none() { fmt_time(0.0) } else if left { format!("-{}", fmt_time((v.duration - v.position).max(0.0))) } else { fmt_time(v.duration) };
     let label = text(s).font(font).color(white(0.55)).w(w);
     if v.current.is_none() {
@@ -309,19 +375,25 @@ pub fn duration_label<S: 'static>(v: &View, key: &str, font: TextStyle, w: f32) 
     }
     theme::focusable(el().key(key.to_string()).role("button").label(if left { "Show duration" } else { "Show time remaining" }))
         .radius(4.0).cursor(rune::Cursor::Pointer)
-        .on_press(|_: &mut S| TIME_LEFT.with_borrow_mut(|t| ***t = !***t))
+        .on_press(|_: &mut S| TIME_LEFT.with_borrow_mut(|t| **t = !**t))
         .child(label.a11y_hidden())
 }
+
+/// `barBounce` as a repeating keyframe slice: 0.4 at 0 s and 1 s, 1.0 at 0.5 s, eased in and out.
+const EQ_BEATS: &[rune::Beat] = &[
+    rune::Beat::new(0.0).scale(0.4),
+    rune::Beat::new(0.5).scale(1.0),
+    rune::Beat::new(1.0).scale(0.4),
+];
 
 /// Three bars that bounce while playing: the "this one is playing" mark in a track list.
 ///
 /// SONE's bars are a CSS loop (`barBounce`: scaleY 0.4 -> 1 -> 0.4 every second, ease-in-out,
-/// the bars 0.2 s apart). Here each bar is a renderer-owned [`rune::Sequence`] of scale
-/// beats on the same curve, drawn at the display's rate with no view rebuilds, layout or app
-/// wakeups. A sequence scales uniformly, so each bar is a wide block scaled about its centre
-/// inside a 3 pt clip: only its height shows the scale. (An opacity `Cycle` would be wall-clock
-/// too, but it wakes on a timer, which landed every other 120 Hz frame.) `key` must be unique
-/// and stable for the row: a new key restarts the bounce.
+/// the bars 0.2 s apart). Here each bar is a renderer-owned repeating [`rune::Sequence`] of
+/// scale beats on the same curve, drawn at the display's rate with no view rebuilds, layout or
+/// app wakeups. A sequence scales uniformly, so each bar is a wide block scaled about its centre
+/// inside a 3 pt clip: only its height shows the scale. `key` must be unique and stable for the
+/// row: a new key restarts the bounce.
 pub fn eq(playing: bool, key: &str) -> El {
     const H: f32 = 16.0;
     let mut r = row().size(15.0, H).gap(3.0).items_center().a11y_hidden();
@@ -329,22 +401,13 @@ pub fn eq(playing: bool, key: &str) -> El {
         let clip = col().w(3.0).h(H).clip_rounded(1.5).justify_center();
         let fill = el().absolute(-13.5, 0.0).w(30.0).h(H).fill(white(0.92));
         r = r.child(if playing {
-            let seq = rune::Sequence::new(eq_beats()).delay(bar as f64 * 0.2);
-            clip.child(fill.key(format!("{key}-eq{bar}")).sequence(seq)) // beat 0 (0.4) holds through the delay
+            let seq = rune::Sequence::new(EQ_BEATS).repeating().delay(bar as f64 * 0.2);
+            clip.child(fill.key(format!("{key}-eq{bar}")).sequence(seq))
         } else {
             clip.child(fill.scale(0.4)) // paused: at rest, at their smallest
         });
     }
     r
-}
-
-/// `barBounce` as beats: 0.4 at each whole second, 1.0 at each half, eased in and out between.
-/// A sequence is finite and holds its last pose, so this runs for an hour of play per mount.
-fn eq_beats() -> &'static [rune::Beat] {
-    static BEATS: std::sync::OnceLock<Vec<rune::Beat>> = std::sync::OnceLock::new();
-    BEATS.get_or_init(|| {
-        (0..=7200).map(|i| rune::Beat::new(i as f64 * 0.5).scale(if i % 2 == 0 { 0.4 } else { 1.0 })).collect()
-    })
 }
 
 pub fn transport<S: 'static>(v: &View, prefix: &str, play_size: f32) -> El {
@@ -555,18 +618,13 @@ const WHEEL_SPRING: Spring = Spring::new(0.22, 0.0);
 /// this app did before.
 const NOTCH_SCALE: f32 = 40.0 / 120.0;
 
-/// A scroll viewport keyed `key` whose notched-wheel scrolling glides.
+/// A scroll viewport keyed `key` whose notched-wheel scrolling glides (40 pt per notch).
+/// Uses [`El::chain_scroll_offset`] so callers can compose their own scroll-offset observers
+/// before or after calling `smooth_wheel`.
 pub fn smooth_wheel<S: 'static>(e: El, key: String) -> El {
-    smooth_wheel_watching::<S>(e, key, |_| {})
-}
-
-/// [`smooth_wheel`] that also tells `watch` where the viewport is scrolled (Rune keeps one
-/// scroll-offset handler per element, which the glide's own needs).
-pub fn smooth_wheel_watching<S: 'static>(e: El, key: String, watch: impl Fn(rune::ScrollPos) + 'static) -> El {
     let (k_offset, k_wheel) = (key.clone(), key.clone());
     e.key(key)
-        .on_scroll_offset(move |p| {
-            watch(p);
+        .chain_scroll_offset(move |p| {
             GLIDES.with(|g| {
                 let mut g = g.borrow_mut();
                 let st = g.entry(k_offset.clone()).or_insert(WheelGlide {
@@ -599,4 +657,23 @@ pub fn smooth_wheel_watching<S: 'static>(e: El, key: String, watch: impl Fn(rune
                 true
             })
         })
+}
+
+/// [`smooth_wheel`] that also chains `watch` via [`El::chain_scroll_offset`].
+#[allow(dead_code)]
+pub fn smooth_wheel_watching<S: 'static>(e: El, key: String, watch: impl Fn(rune::ScrollPos) + 'static) -> El {
+    smooth_wheel::<S>(e, key).chain_scroll_offset(watch)
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::EQ_BEATS;
+
+    #[test]
+    fn eq_uses_tiny_repeating_sequence() {
+        assert_eq!(EQ_BEATS.len(), 3);
+        let seq = rune::Sequence::new(EQ_BEATS).repeating();
+        assert_eq!(seq.duration(), 1.0);
+        assert_eq!(seq.rest().scale, 0.4);
+    }
 }

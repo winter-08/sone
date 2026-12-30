@@ -7,7 +7,7 @@
 
 use crate::controller::{self, Cmd, View};
 use crate::data::{self, Key};
-use crate::glyph::{G, glyph};
+use crate::glyph::{G, glyph, lucide};
 use crate::theme::{self, accent};
 use crate::ui::{self, caps, t, white};
 use crate::App;
@@ -724,18 +724,27 @@ pub fn header(s: &App) -> El {
         }))
         .child(spacer())
         .child(bar)
-        .child(crate::profile::account_button(crate::profile::avatar()).on_press(|s: &mut App| {
-            s.nav.menu_open = !s.nav.menu_open;
-            if s.nav.menu_open {
-                data::want(Key::Profile);
-            }
-        }))
+        .child({
+            let kit = theme::current_kit();
+            let btn = crate::profile::account_button(crate::profile::avatar()).on_press(|s: &mut App| {
+                s.nav.menu_open = !s.nav.menu_open;
+                if s.nav.menu_open {
+                    data::want(Key::Profile);
+                }
+            });
+            rune_kit::Menu::new("account-menu")
+                .trigger(btn)
+                .open(s.nav.menu_open)
+                .build_trigger(&kit)
+        })
 }
 
 /// The suggestions dropdown under the search field (React SearchBar).
 /// One entry of the search dropdown, in display order.
 #[derive(Clone, Debug)]
 enum Entry {
+    /// A non-selectable section header (skipped by `ListNav`).
+    Header(&'static str),
     /// A recent search (the field is empty): searches it again; removable.
     Recent(String),
     /// A text suggestion: fills the search bar and searches. `true` for one from the server's
@@ -746,6 +755,20 @@ enum Entry {
     /// A direct hit on a track (the full track): its row opens the album, its picture plays it.
     Track(String, Value, HitLook),
     ViewAll,
+}
+
+impl Entry {
+    fn is_header(&self) -> bool {
+        matches!(self, Entry::Header(_))
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Entry::Header(h) => h,
+            Entry::Recent(t) | Entry::Text(t, _) | Entry::Hit(t, ..) | Entry::Track(t, ..) => t,
+            Entry::ViewAll => "View all results",
+        }
+    }
 }
 
 /// How a direct hit shows in the dropdown: what it is ("Album · <artist>"), its picture, and
@@ -802,7 +825,14 @@ fn forget_search(s: &mut App, q: &str) {
 
 fn dropdown_entries(s: &App, q: &str) -> Vec<Entry> {
     if q.is_empty() {
-        return s.nav.coll.ui.search_history.iter().take(HISTORY_SHOWN).map(|h| Entry::Recent(h.clone())).collect();
+        let recent: Vec<Entry> = s.nav.coll.ui.search_history.iter().take(HISTORY_SHOWN).map(|h| Entry::Recent(h.clone())).collect();
+        if recent.is_empty() {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(recent.len() + 1);
+        out.push(Entry::Header("Recent searches"));
+        out.extend(recent);
+        return out;
     }
     let Some(v) = data::peek(&Key::Suggest(q.to_string())) else { return vec![] };
     let hidden = |t: &str| HIDDEN.with(|h| h.borrow().contains(&t.to_lowercase()));
@@ -878,6 +908,7 @@ fn pick(s: &mut App, e: Entry) {
     s.nav.search_open = false;
     s.nav.search_sel = None;
     match e {
+        Entry::Header(_) => {}
         Entry::Recent(q) | Entry::Text(q, _) => search_for(s, q),
         Entry::Hit(_, p, ..) => go(s, p),
         // SearchBar: a track's row opens its album (its picture plays it)
@@ -895,10 +926,38 @@ fn pick(s: &mut App, e: Entry) {
     }
 }
 
-/// Keys in the search field: ↑/↓ move through the dropdown, Tab completes the text to the
+/// Runs `rune_headless::ListNav` over dropdown `entries` (skipping non-selectable `Entry::Header`
+/// rows) while preserving Enter-to-search-page submission when no row is highlighted.
+fn step_search_nav(sel: &mut Option<usize>, entries: &[Entry], q_empty: bool, ev: &rune::KeyEvent) -> rune_kit::RovingOutcome {
+    // Keep Home/End editing the text caret when the search field has text.
+    if !q_empty && matches!(ev.key, rune::Key::Home | rune::Key::End) {
+        return rune_kit::RovingOutcome::Ignored;
+    }
+    let mut nav = rune_kit::ListNav::vertical()
+        .active(*sel)
+        .wrap(true)
+        .page_size(6)
+        .space_activates(false)
+        .require_active(true)
+        .type_ahead_enabled(false);
+    let outcome = nav.handle_key(
+        ev,
+        rune::Direction::Ltr,
+        0.0,
+        entries.len(),
+        |i| entries[i].label(),
+        |i| entries[i].is_header(),
+    );
+    if matches!(outcome, rune_kit::RovingOutcome::Moved(_) | rune_kit::RovingOutcome::Activate(_)) {
+        *sel = nav.current();
+    }
+    outcome
+}
+
+/// Keys in the search field: ↑/↓/PageUp/PageDown move through the dropdown via
+/// `rune_headless::ListNav` (skipping section headers), Tab completes the text to the
 /// highlighted (or first) suggestion, Enter opens the highlighted entry (or searches, through
-/// `on_submit`), Escape closes the dropdown and leaves the field (SearchBar.tsx has Enter and
-/// Escape; arrows and Tab go further).
+/// `on_submit`), Escape closes the dropdown and leaves the field.
 fn search_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // bound Ctrl and Alt shortcuts run from the search field too (keys.rs)
     if crate::keys::field_key(s, ev, tx) {
@@ -906,48 +965,40 @@ fn search_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     let q = s.nav.search.text.trim().to_string();
     let entries = if q.is_empty() || s.nav.search_open { dropdown_entries(s, &q) } else { vec![] };
-    match &ev.key {
-        rune::Key::Down | rune::Key::Up if !entries.is_empty() => {
-            let n = entries.len();
-            s.nav.search_sel = Some(match (s.nav.search_sel, ev.key == rune::Key::Down) {
-                (None, true) => 0,
-                (None, false) => n - 1,
-                (Some(i), true) => (i + 1) % n,
-                (Some(i), false) => (i + n - 1) % n,
-            });
-            true
-        }
-        rune::Key::Tab if !ev.mods.shift => {
-            let target = s.nav.search_sel.and_then(|i| entries.get(i)).and_then(|e| match e {
-                Entry::Recent(t) | Entry::Text(t, _) | Entry::Hit(t, ..) | Entry::Track(t, ..) => Some(t.clone()),
-                Entry::ViewAll => None,
-            }).or_else(|| entries.iter().find_map(|e| if let Entry::Text(t, _) = e { Some(t.clone()) } else { None }));
-            match target {
-                Some(t) if t != s.nav.search.text => {
-                    set_search_text(s, &t, true);
-                    s.nav.search_sel = None;
-                    s.nav.search_open = true;
-                    s.nav.suggest_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
-                    true
-                }
-                _ => false,
-            }
-        }
-        rune::Key::Enter => match s.nav.search_sel.and_then(|i| entries.get(i)).cloned() {
-            Some(e) => {
-                pick(s, e);
+    if matches!(ev.key, rune::Key::Tab) && !ev.mods.shift {
+        let target = s.nav.search_sel.and_then(|i| entries.get(i)).and_then(|e| match e {
+            Entry::Recent(t) | Entry::Text(t, _) | Entry::Hit(t, ..) | Entry::Track(t, ..) => Some(t.clone()),
+            Entry::Header(_) | Entry::ViewAll => None,
+        }).or_else(|| entries.iter().find_map(|e| if let Entry::Text(t, _) = e { Some(t.clone()) } else { None }));
+        return match target {
+            Some(t) if t != s.nav.search.text => {
+                set_search_text(s, &t, true);
+                s.nav.search_sel = None;
+                s.nav.search_open = true;
+                s.nav.suggest_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
                 true
             }
-            None => false,
-        },
+            _ => false,
+        };
+    }
+    match step_search_nav(&mut s.nav.search_sel, &entries, q.is_empty(), ev) {
+        rune_kit::RovingOutcome::Moved(_) => true,
+        rune_kit::RovingOutcome::Activate(i) => {
+            if let Some(e) = entries.get(i).cloned() {
+                pick(s, e);
+                true
+            } else {
+                false
+            }
+        }
         // SearchBar: Escape closes the dropdown and blurs the field
-        rune::Key::Escape if s.nav.search_open || q.is_empty() => {
+        rune_kit::RovingOutcome::Escape if s.nav.search_open || q.is_empty() => {
             s.nav.search_open = false;
             s.nav.search_sel = None;
             s.nav.search.focused = false;
             true
         }
-        _ => false,
+        rune_kit::RovingOutcome::Escape | rune_kit::RovingOutcome::Ignored => false,
     }
 }
 
@@ -977,9 +1028,6 @@ pub fn dropdown(s: &App) -> Option<El> {
     }
     let sel = s.nav.search_sel;
     let mut list = col().w_full().padding(8.0).gap(2.0);
-    if q.is_empty() {
-        list = list.child(row().h(26.0).px(10.0).items_center().child(caps("Recent searches", 0.45)));
-    }
     let mut hit_n = 0;
     let mut sug_n = 0;
     let mut has_hits = false;
@@ -991,6 +1039,7 @@ pub fn dropdown(s: &App) -> Option<El> {
             .fill(fill).hover(white(0.08)).cursor(rune::Cursor::Pointer)
             .preserve_focus_on_press(true);
         let el_ = match e {
+            Entry::Header(title) => row().h(26.0).px(10.0).items_center().child(caps(title, 0.45)),
             Entry::Recent(t) | Entry::Text(t, _) => {
                 sug_n += 1;
                 let recent = matches!(e, Entry::Recent(_)) || matches!(e, Entry::Text(_, true));
@@ -1076,13 +1125,30 @@ pub fn dropdown(s: &App) -> Option<El> {
     } else if !q.is_empty() && !has_hits {
         list = list.child(row().w_full().h(56.0).justify_center().items_center().child(text("No results found").font(t_(13.0, 500.0)).color(white(0.45))));
     }
-    // SearchBar.tsx: 420 px wide, right-aligned 8 px under the search field, at most 70vh tall
-    // and scrolling. `anchored_fit` sizes it to the room below (or above) the field.
-    Some(
-        theme::overlay_surface(col().key("suggest").w(420.0).anchored_fit("search-bar", rune::Side::Bottom, rune::Align::End, 8.0), theme::Overlay::Menu)
-            .clip_rounded(theme::RADIUS_OVERLAY)
-            .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)),
-    )
+    // SearchBar.tsx: 420 px wide, right-aligned 8 px under the search field, scrolling inside
+    // an anchored non-blocking `Popover` (keeping focus on the search input).
+    let kit = theme::current_kit();
+    let mut layer = Vec::new();
+    rune_kit::Popover::new("suggest")
+        .content_key("suggest")
+        .anchor_key("search-bar")
+        .label("Search suggestions")
+        .open(true)
+        .placement(rune_kit::Placement::BottomEnd)
+        .gutter(8.0)
+        .width(420.0)
+        .padding(0.0)
+        .focus_return(false)
+        .non_blocking_dismiss(true)
+        .close_on_escape(true)
+        .on_close(|s: &mut App| {
+            s.nav.search_open = false;
+            s.nav.search_sel = None;
+            s.nav.search.focused = false;
+        })
+        .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .build_overlay(&kit, &mut layer);
+    layer.into_iter().next()
 }
 
 /// A direct hit's picture in the dropdown (48 pt): round for an artist. Decorative.
@@ -1165,15 +1231,32 @@ pub fn sidebar(s: &App, w: f32) -> El {
             .child(nav_glyph(g, on))
             .child(text(label.to_string()).font(t(14.0, 600.0)).color(white(if on { 0.95 } else { 0.75 })).a11y_hidden())
     };
-    let tab = |key: &str, label: &str, which: LibTab| {
-        let on = s.nav.lib == which;
-        theme::focusable(row().key(key.to_string()).role("button").label(label)).focus_selected(on).h(28.0).px(10.0).radius(14.0).items_center()
-            .fill(if on { white(0.16) } else { white(0.06) }).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
-                *s.nav.lib = which;
-            })
-            .child(text(label.to_string()).font(t(12.0, 600.0)).color(white(0.9)).a11y_hidden())
+    let lib_sel = match *s.nav.lib {
+        LibTab::Playlists => 0,
+        LibTab::Albums => 1,
+        LibTab::Artists => 2,
+        LibTab::Mixes => 3,
     };
+    let kit = theme::current_kit();
+    let mut tabs_ctrl = rune_kit::SegmentedControl::new(&["Playlists", "Albums", "Artists", "Mixes"], Some(lib_sel))
+        .key("lib-tabs")
+        .label("Library sections")
+        .as_tabs()
+        .segment_key(0, "tab-pl")
+        .segment_key(1, "tab-al")
+        .segment_key(2, "tab-ar")
+        .segment_key(3, "tab-mx")
+        .flat()
+        .on_pick(|s: &mut App, i, _| {
+            *s.nav.lib = match i {
+                0 => LibTab::Playlists,
+                1 => LibTab::Albums,
+                2 => LibTab::Artists,
+                _ => LibTab::Mixes,
+            };
+        });
+    tabs_ctrl = if w < 280.0 { tabs_ctrl.fit().scrolls(true) } else { tabs_ctrl.width(None) };
+    let tabs = tabs_ctrl.build(&kit);
     // "Your Library" collapses the sidebar to its icons and expands it again (React Sidebar).
     let lib_toggle = |collapsed: bool| row().key("lib").role("button").label("Your Library").shrink().h(34.0).px(8.0).gap(10.0).items_center().cursor(rune::Cursor::Pointer)
         .hover(white(0.06)).radius(8.0).focusable(true)
@@ -1198,10 +1281,6 @@ pub fn sidebar(s: &App, w: f32) -> El {
             .child(el().h(10.0))
             .child(lib_toggle(true))
             .child(ui::smooth_wheel::<App>(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec { stick_bottom: false }).child(crate::library::sidebar_list(s)), "lib-scroll".into()).labelled_by("lib"));
-    }
-    let mut tabs = row().gap(6.0).focus_group().child(tab("tab-pl", "Playlists", LibTab::Playlists)).child(tab("tab-al", "Albums", LibTab::Albums)).child(tab("tab-ar", "Artists", LibTab::Artists)).child(tab("tab-mx", "Mixes", LibTab::Mixes));
-    if w < 280.0 {
-        tabs = tabs.flex_wrap(); // a narrowed sidebar (Shell): the chips take two lines
     }
     col()
         .key("sidebar")
@@ -1414,11 +1493,12 @@ pub fn page(s: &App, v: &View) -> El {
         Page::Profile => crate::profile::page(s),
         Page::ProfilePlaylists => crate::profile::playlists_page(s),
     };
-    // `.cache()`: without it Rune culls content outside the viewport, from paint and from the
-    // accessibility tree, so screen readers (and the verifier) would miss everything below the fold.
     // React's PageContainer: content at most 1520 pt wide, centred, so a wide window doesn't
     // stretch rows across the whole screen. Its width is measured for Home's grids and rows.
-    let content = col().w_full().max_w(1520.0).px(24.0).py(24.0).gap(18.0).cache()
+    // Upstream Rune's accessibility walk emits all live nodes under a scroll viewport via its
+    // transform without viewport-culling offscreen items, so a full-page `.cache()` layer is no
+    // longer needed and removing it restores paint-time viewport culling.
+    let content = col().w_full().max_w(1520.0).px(24.0).py(24.0).gap(18.0)
         .on_drawn_layout_tx(|s: &mut App, r, tx| {
             let w = (r[2] - 48.0).max(200.0);
             if (*s.nav.content_w - w).abs() >= 1.0 { *s.nav.content_w = w } else { tx.live_only() }
@@ -1959,10 +2039,9 @@ fn menu_item(key: &str, label: &str, checked: Option<bool>, on: impl Fn(&mut App
             on(s)
         })
         .child(text(label.to_string()).font(t(13.0, 500.0)).color(white(0.9)).truncate().grow(1.0).min_w(0.0).a11y_hidden());
-    // A toggle shows its state as a switch. (Its accessible state isn't set: `checked` would
-    // make AT-SPI report this button as a toggle button, a different role.)
+    // Expose toggle state via `a11y_selected` while keeping `role="button"` intact.
     if let Some(c) = checked {
-        r = r.child(ui::switch_mark(c));
+        r = r.a11y_selected(c).child(ui::switch_mark(c));
     }
     r
 }
@@ -1982,48 +2061,62 @@ fn menu_profile(name: &str) -> El {
         .child(text(name.to_string()).font(t(14.0, 650.0)).color(white(theme::TEXT)).truncate().grow(1.0).min_w(0.0).a11y_hidden())
 }
 
-/// The Account button's menu (React AccountMenu).
+/// The Account button's menu (React AccountMenu), built with `rune_kit::Menu` themed via
+/// [`theme::current_kit`].
 pub fn account_menu(s: &App, v: &View) -> Option<El> {
     if !s.nav.menu_open {
         return None;
     }
     let name = data::ready(Key::Profile).and_then(|p| p.get(0).and_then(|n| n.as_str()).map(str::to_string)).unwrap_or_default();
     let (bp, ex) = (v.bit_perfect, v.exclusive);
-    let mut m = theme::overlay_surface(col().key("account-menu").w(260.0).padding(8.0).gap(2.0), theme::Overlay::Menu).focus_group();
+    let kit = theme::current_kit();
+    let mut m = rune_kit::Menu::new("account-menu")
+        .label("Account")
+        .open(true)
+        .placement(rune_kit::Placement::BottomEnd)
+        .gutter(8.0)
+        .min_width(260.0)
+        .padding(8.0)
+        .on_close(|s: &mut App| s.nav.menu_open = false);
     if !name.is_empty() {
-        m = m.child(menu_profile(&name)).child(el().w_full().h(1.0).my(4.0).fill(white(0.08)));
+        m = m.custom(menu_profile(&name)).separator();
     }
-    m = m.child(menu_item("am-exclusive", "Exclusive output", Some(ex), move |s: &mut App| crate::settings::set_exclusive(s, !ex)));
+    m = m.custom(menu_item("am-exclusive", "Exclusive output", Some(ex), move |s: &mut App| crate::settings::set_exclusive(s, !ex)));
     // With exclusive output on: the output device, and bit-perfect (UserMenu).
     if ex {
         if let Some(d) = crate::settings::device_picker(s) {
-            m = m.child(d);
+            m = m.custom(d);
         }
-        m = m.child(menu_item("am-bitperfect", "Bit-perfect", Some(bp), move |_: &mut App| crate::settings::set_bit_perfect(!bp)));
+        m = m.custom(menu_item("am-bitperfect", "Bit-perfect", Some(bp), move |_: &mut App| crate::settings::set_bit_perfect(!bp)));
     }
     m = m
-        .child(menu_item("am-settings", "Settings", None, |s: &mut App| {
+        .item(rune_kit::MenuItem::new("Settings").key("am-settings").on_select(|s: &mut App| {
+            s.nav.menu_open = false;
             s.nav.settings_tab = SettingsTab::Playback;
             s.nav.settings_open = true;
             load_setting_fields(s);
         }))
-        .child(menu_item("am-shortcuts", "Shortcuts", None, |s: &mut App| s.nav.dialog = Some(Dialog::Shortcuts)))
-        .child(menu_item("am-about", "About", None, |s: &mut App| s.nav.dialog = Some(Dialog::About)))
-        // (UserMenu draws Log out in red, with its icon)
-        .child(theme::focusable_row(row().key("am-logout").role("button").label("Log out")).w_full().h(36.0).px(12.0).gap(10.0).radius(theme::inset_radius(8.0)).items_center()
-            .hover(white(0.08)).cursor(rune::Cursor::Pointer)
-            .on_press(|s: &mut App| {
-                s.nav.menu_open = false;
-                controller::send(Cmd::Logout)
-            })
-            .child(glyph(G::LogOut, 16.0, theme::danger()))
-            .child(text("Log out").font(t(13.0, 500.0)).color(theme::danger()).grow(1.0).a11y_hidden()));
-    // A modal layer over the window: the page is inert while the menu is open, and a press
-    // anywhere outside the menu closes it.
-    Some(el().key("am-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .modal(false, |s: &mut App| s.nav.menu_open = false)
-        .on_press(|s: &mut App| s.nav.menu_open = false).on_secondary_press(|s: &mut App, _, _| s.nav.menu_open = false)
-        .child(row().pin(None, Some(56.0), Some(120.0), None).child(m.role("menu").label("Account").on_press(|_: &mut App| {}))))
+        .item(rune_kit::MenuItem::new("Shortcuts").key("am-shortcuts").on_select(|s: &mut App| {
+            s.nav.menu_open = false;
+            s.nav.dialog = Some(Dialog::Shortcuts);
+        }))
+        .item(rune_kit::MenuItem::new("About").key("am-about").on_select(|s: &mut App| {
+            s.nav.menu_open = false;
+            s.nav.dialog = Some(Dialog::About);
+        }))
+        .item(
+            rune_kit::MenuItem::new("Log out")
+                .key("am-logout")
+                .icon(lucide(G::LogOut))
+                .danger(true)
+                .on_select(|s: &mut App| {
+                    s.nav.menu_open = false;
+                    controller::send(Cmd::Logout);
+                }),
+        );
+    let mut layer = Vec::new();
+    m.build_overlay(&kit, &mut layer);
+    Some(el().key("am-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).children(layer))
 }
 
 pub(crate) fn open_url(url: &str) {
@@ -2091,20 +2184,38 @@ pub fn drawer_cover_side(shell: Shell) -> f32 {
 
 pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
     let tab = (*s.nav.drawer)?;
-    // (each with its icon, as React's TABS)
-    let t_btn = |key: &str, label: &str, which: Drawer, g: G| {
-        let on = tab == which;
-        theme::focusable(row().key(key.to_string()).role("button").label(label)).focus_selected(on).h(30.0).px(10.0).gap(6.0).radius(15.0).items_center()
-            .fill(if on { white(0.14) } else { white(0.05) }).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| *s.nav.drawer = Some(which))
-            .child(glyph(g, 12.0, white(if on { 0.85 } else { 0.6 })).a11y_hidden())
-            .child(text(label.to_string()).font(t(11.0, 600.0)).color(white(0.85)).a11y_hidden())
+    let kit = theme::current_kit();
+    let drawer_sel = match tab {
+        Drawer::Queue => 0,
+        Drawer::Suggested => 1,
+        Drawer::Lyrics => 2,
+        Drawer::Credits => 3,
     };
-    let tabs = row().gap(6.0).flex_wrap().focus_group()
-        .child(t_btn("dr-queue", "Play queue", Drawer::Queue, G::List))
-        .child(t_btn("dr-suggested", "Suggested tracks", Drawer::Suggested, G::Sparkles))
-        .child(t_btn("dr-lyrics", "Lyrics", Drawer::Lyrics, G::Mic))
-        .child(t_btn("dr-credits", "Credits", Drawer::Credits, G::Users));
+    let tabs = rune_kit::SegmentedControl::new(
+        &["Play queue", "Suggested tracks", "Lyrics", "Credits"],
+        Some(drawer_sel),
+    )
+    .key("drawer-tabs")
+    .label("Now playing tabs")
+    .as_tabs()
+    .icons(&[Some(lucide(G::List)), Some(lucide(G::Sparkles)), Some(lucide(G::Mic)), Some(lucide(G::Users))])
+    .icon_size(12.0)
+    .segment_key(0, "dr-queue")
+    .segment_key(1, "dr-suggested")
+    .segment_key(2, "dr-lyrics")
+    .segment_key(3, "dr-credits")
+    .fit()
+    .scrolls(true)
+    .flat()
+    .on_pick(|s: &mut App, i, _| {
+        *s.nav.drawer = Some(match i {
+            0 => Drawer::Queue,
+            1 => Drawer::Suggested,
+            2 => Drawer::Lyrics,
+            _ => Drawer::Credits,
+        });
+    })
+    .build(&kit);
     took_loading();
     let body = match tab {
         Drawer::Queue => queue_panel(v),
@@ -2189,11 +2300,24 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
         scroller
     };
     let d = if wide { d } else { wash(d.fill(theme::drawer_bg())) };
+    let drawer_scroll = ui::smooth_wheel::<App>(scroller, "drawer-scroll".into())
+        .chain_scroll_offset(move |p| {
+            if lyrics_tab {
+                watch_lyrics_scroll(p);
+            } else if queue_tab {
+                crate::queue_ui::note_scroll(p);
+            }
+        })
+        .labelled_by(match tab { Drawer::Queue => "dr-queue", Drawer::Suggested => "dr-suggested", Drawer::Lyrics => "dr-lyrics", Drawer::Credits => "dr-credits" })
+        .busy(took_loading());
+    let drawer_scroll = if queue_tab {
+        rune_kit::watch_scroll_viewport(drawer_scroll, "qp-rows")
+    } else {
+        drawer_scroll
+    };
     let mut d = d.padding(16.0).gap(12.0)
         .child(head)
-        .child(ui::smooth_wheel_watching::<App>(scroller, "drawer-scroll".into(), move |p| if lyrics_tab { watch_lyrics_scroll(p) } else if queue_tab { crate::queue_ui::note_scroll(p) })
-            .labelled_by(match tab { Drawer::Queue => "dr-queue", Drawer::Suggested => "dr-suggested", Drawer::Lyrics => "dr-lyrics", Drawer::Credits => "dr-credits" })
-            .busy(took_loading()));
+        .child(drawer_scroll);
     if tab == Drawer::Lyrics && *s.nav.lyrics_scrolled && v.current.as_ref().and_then(|c| synced_lyrics(c.id)).is_some() {
         // LyricsTab: the floating "Sync lyrics" button once the user scrolls away
         d = d.child(theme::focusable(row().key("ly-sync").role("button").label("Sync lyrics")).pin(None, None, Some(32.0), Some(16.0)).h(36.0).px(16.0).gap(8.0).radius(18.0).items_center()
@@ -2218,17 +2342,26 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
             // (nothing playing: the tabs alone, at the full width)
             None => outer,
         };
-        return Some(wash(outer).child(d.grow(1.0)).transition(slide()));
+        return Some(wash(outer).child(d.grow(1.0)).transition(slide()).on_escape(|s: &mut App, _| *s.nav.drawer = None));
     }
     let d = d.transition(slide());
     if !shell.drawer_docked {
-        // Over the page, a press beside the sheet closes it (React's backdrop).
+        // Over the page, a press beside the sheet closes it (React's backdrop), scoped to
+        // `"content"` so header, sidebar and player bar stay interactive while the page behind
+        // the sheet is inert.
         let scrim = el().key("drawer-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(theme::black(0.35)).a11y_hidden()
             .transition(rune::Transition::opacity().springs(rune::SpringPair::new(rune::Spring::new(0.2, 0.0), rune::Spring::new(0.2, 0.0))))
             .on_press(|s: &mut App| *s.nav.drawer = None);
-        return Some(el().key("drawer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(scrim).child(d));
+        return Some(
+            el().key("drawer")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .modal(false, |s: &mut App| *s.nav.drawer = None)
+                .modal_scope("content")
+                .child(scrim)
+                .child(d),
+        );
     }
-    Some(d)
+    Some(d.on_escape(|s: &mut App, _| *s.nav.drawer = None))
 }
 
 // Synced (LRC) lines as (seconds, text); plain lyrics as untimed lines.
@@ -2327,8 +2460,6 @@ const LYRICS_SINE: rune::Easing = rune::Easing::cubic(0.37, 0.0, 0.63, 1.0);
 thread_local! {
     /// The Lyrics tab's scroll offset and range as last reported (None: not shown since).
     static LY_SCROLL: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
-    /// Until when a scroll is the app's own glide to the active line (LyricsTab isAutoScrolling).
-    static LY_AUTO_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static LY_LAYOUT: std::cell::RefCell<LyricsLayout> = std::cell::RefCell::new(LyricsLayout::default());
 }
 static LY_USER_SCROLLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2371,15 +2502,9 @@ pub fn forget_lyrics_scroll() {
     });
 }
 
-/// The app is about to glide the Lyrics tab to a line: the scrolling that follows is its own.
-pub fn lyrics_auto_scroll() {
-    LY_AUTO_UNTIL.with(|c| c.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(1600))));
-}
-
 /// Centre lyric line `i` inside the drawer's Lyrics tab using our custom smooth spring when
 /// layout is known, falling back to Rune's built-in `scroll_center_in` before the first layout.
 pub fn scroll_lyrics_to(tx: &mut Tx, i: usize, instant: bool) {
-    lyrics_auto_scroll();
     let target = LY_LAYOUT.with(|l| {
         let l = l.borrow();
         let origin = l.origin_y?;
@@ -2402,15 +2527,13 @@ pub fn scroll_lyrics_to(tx: &mut Tx, i: usize, instant: bool) {
     }
 }
 
-/// The Lyrics tab's scroll offset, every frame it moves: a move the app didn't make (the
-/// scrollbar, the keyboard; the wheel says so itself) is the user scrolling away (LyricsTab's
-/// scroll listener). A changed range is the content resizing, not a scroll.
+/// The Lyrics tab's scroll offset, every frame it moves: `ScrollSource::Direct` (or post-release
+/// `Momentum`) identifies user-driven scrolling (scrollbar drag, scroll keys, trackpad, touch)
+/// while `ScrollSource::Programmatic` (the app's 0.68 s glide) and `ScrollSource::None` (layout
+/// or resize) are ignored.
 fn watch_lyrics_scroll(at: rune::ScrollPos) {
-    let now = (at.offset[1], at.max[1]);
-    let before = LY_SCROLL.with(|c| c.replace(Some(now)));
-    let Some((off, max)) = before else { return };
-    let auto = LY_AUTO_UNTIL.with(|c| c.get()).is_some_and(|t| std::time::Instant::now() < t);
-    if !auto && (max - now.1).abs() < 0.5 && (off - now.0).abs() > 2.0 {
+    LY_SCROLL.with(|c| c.set(Some((at.offset[1], at.max[1]))));
+    if matches!(at.source, rune::ScrollSource::Direct | rune::ScrollSource::Momentum) {
         LY_USER_SCROLLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -2976,6 +3099,58 @@ mod feed_tests {
         assert_eq!(m("2024-02-29T23:30:00.000-0100"), 2024 * 12 + 2);
         assert_eq!(m("2024-02-01T00:30:00+01:00"), 2024 * 12);
         assert_eq!(m("2024-02-01T00:00:00.000+0000"), 2024 * 12 + 1);
+    }
+}
+
+#[cfg(test)]
+mod search_nav_and_lyrics_scroll_tests {
+    use super::{Entry, step_search_nav, take_lyrics_user_scroll, watch_lyrics_scroll};
+    use rune::{Key, KeyEvent, Mods, ScrollPos, ScrollSource};
+    use rune_kit::RovingOutcome;
+
+    fn key(k: Key) -> KeyEvent {
+        KeyEvent { key: k, mods: Mods::default() }
+    }
+
+    #[test]
+    fn list_nav_skips_headers_and_defers_unselected_enter_to_submit() {
+        let entries = vec![
+            Entry::Header("Recent searches"),
+            Entry::Recent("daft punk".into()),
+            Entry::Recent("radiohead".into()),
+        ];
+        let mut sel = None;
+        // Enter with no row highlighted falls through so on_submit opens the search page.
+        assert_eq!(step_search_nav(&mut sel, &entries, false, &key(Key::Enter)), RovingOutcome::Ignored);
+        assert_eq!(sel, None);
+        // Down skips the non-selectable header and lands on index 1.
+        assert_eq!(step_search_nav(&mut sel, &entries, true, &key(Key::Down)), RovingOutcome::Moved(1));
+        assert_eq!(sel, Some(1));
+        // Down again moves to index 2, then wraps back to index 1 (skipping header 0).
+        assert_eq!(step_search_nav(&mut sel, &entries, true, &key(Key::Down)), RovingOutcome::Moved(2));
+        assert_eq!(step_search_nav(&mut sel, &entries, true, &key(Key::Down)), RovingOutcome::Moved(1));
+        // Enter activates the highlighted row.
+        assert_eq!(step_search_nav(&mut sel, &entries, true, &key(Key::Enter)), RovingOutcome::Activate(1));
+    }
+
+    #[test]
+    fn lyrics_scroll_ignores_programmatic_and_detects_direct() {
+        let _ = take_lyrics_user_scroll();
+        let mut pos = ScrollPos::default();
+        pos.offset = [0.0, 120.0];
+        pos.max = [0.0, 600.0];
+        pos.source = ScrollSource::Programmatic;
+        watch_lyrics_scroll(pos);
+        assert!(!take_lyrics_user_scroll());
+
+        pos.source = ScrollSource::None;
+        watch_lyrics_scroll(pos);
+        assert!(!take_lyrics_user_scroll());
+
+        pos.source = ScrollSource::Direct;
+        watch_lyrics_scroll(pos);
+        assert!(take_lyrics_user_scroll());
+        assert!(!take_lyrics_user_scroll());
     }
 }
 

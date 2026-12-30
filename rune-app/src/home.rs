@@ -181,10 +181,121 @@ static PAGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Str
 /// The tabs whose stale first page has been refreshed (once a session each).
 static REFRESHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
-/// After Log out: the next account's tabs page and refresh as a fresh session's do.
+/// Width of one card in a horizontal carousel spanning `content_w` points, sizing whole cards
+/// across the available width.
+pub(crate) fn carousel_card_width(content_w: f32) -> f32 {
+    let cols = ((content_w + CARD_GAP) / (MIN_CARD + CARD_GAP)).floor().clamp(2.0, 8.0);
+    ((content_w - (cols - 1.0) * CARD_GAP) / cols).floor()
+}
+
+/// Optional keys and accessible names for a carousel's header prev/next scroll buttons.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CarouselArrows<'a> {
+    pub prev_key: Option<&'a str>,
+    pub next_key: Option<&'a str>,
+    pub prev_label: Option<&'a str>,
+    pub next_label: Option<&'a str>,
+}
+
+/// Reusable horizontal card carousel: a section header with `title`, previous/next page-scroll
+/// buttons beside an optional `trailing` action (such as "View all"), over a sideways-scrolling
+/// card strip keyed `row_key`. Tracks each row's [`rune::ScrollPos`] and bumps [`version`] only
+/// when an arrow's enabled state changes, so `home.rs` and `profile.rs` share one carousel
+/// implementation without duplicating scroll state.
+pub(crate) fn carousel_row(
+    row_key: &str,
+    title: Option<El>,
+    trailing: Option<El>,
+    arrows: CarouselArrows<'_>,
+    cards: Vec<El>,
+) -> Option<El> {
+    if cards.is_empty() {
+        return None;
+    }
+    let key = row_key.to_string();
+    let k_obs = key.clone();
+    let mut strip = row()
+        .key(key.clone())
+        .w_full()
+        .gap(CARD_GAP)
+        .items_start()
+        .scroll_x()
+        .on_scroll_offset(move |p| {
+            ROWS.with(|m| {
+                let was = m.borrow_mut().insert(k_obs.clone(), p);
+                if was.as_ref().map(ways) != Some(ways(&p)) {
+                    ARROWS.with(|a| a.set(a.get().wrapping_add(1)));
+                }
+            })
+        });
+    for cd in cards {
+        strip = strip.child(cd);
+    }
+
+    let mut head = row().w_full().items_center().gap(8.0);
+    if let Some(title_el) = title {
+        head = head.child(title_el);
+    }
+    head = head.child(spacer());
+
+    let (back, fwd) = can_scroll(&key);
+    let specs = [
+        (G::Back, -1.0f32, back, arrows.prev_key, arrows.prev_label, "prev"),
+        (G::Forward, 1.0f32, fwd, arrows.next_key, arrows.next_label, "next"),
+    ];
+    for (g, dir, can, custom_key, label, suffix) in specs {
+        let k = key.clone();
+        let btn_key = custom_key.map(str::to_string).unwrap_or_else(|| format!("{key}-{suffix}"));
+        let mut b = el().key(btn_key).role("button");
+        if let Some(lbl) = label {
+            b = theme::focusable(b.label(lbl));
+        }
+        b = b.size(32.0, 32.0).radius(16.0).items_center().justify_center();
+        // When unnamed (Home), a row that fits keeps its arrows undrawn and disabled so the
+        // accessibility inventory stays stable across window widths; named arrows (Profile)
+        // stay dimmed at 0.3 when disabled.
+        let ink = if can {
+            white(0.9)
+        } else if back || fwd || label.is_some() {
+            white(0.3)
+        } else {
+            white(0.0)
+        };
+        let b = if !can {
+            b.disabled(true)
+        } else {
+            b.fill(white(0.08))
+                .hover(white(0.14))
+                .press_scale(0.92)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |_: &mut App, tx: &mut Tx| {
+                    // A page at a time: the row's width plus a gap, so cards land aligned.
+                    if let Some(p) = ROWS.with(|m| m.borrow().get(&k).copied()) {
+                        let x = (p.offset[0] + dir * (p.viewport[0] + CARD_GAP)).clamp(0.0, p.max[0].max(0.0));
+                        tx.scroll_to(k.clone(), x, 0.0);
+                    }
+                })
+        };
+        head = head.child(b.child(glyph(g, 18.0, ink)));
+    }
+    if let Some(action) = trailing {
+        head = head.child(action);
+    }
+
+    Some(col().w_full().gap(14.0).child(head).child(strip))
+}
+
+/// After Log out: the next account's tabs page and refresh as a fresh session's do, and
+/// remembered carousel scroll positions reset.
 pub fn reset_after_logout() {
     PAGED.lock().unwrap().clear();
     REFRESHED.lock().unwrap().clear();
+    ROWS.with(|m| {
+        if !m.borrow().is_empty() {
+            m.borrow_mut().clear();
+            ARROWS.with(|a| a.set(a.get().wrapping_add(1)));
+        }
+    });
 }
 
 /// Home.tsx: a first page the backend served stale from its cache shows at once, and the tab is
@@ -299,14 +410,23 @@ pub(crate) fn section(scope: &str, si: usize, sec: &Value, w: f32) -> Option<El>
     let mixed = items.iter().map(data::kind).filter(|k| !k.is_empty()).collect::<std::collections::HashSet<_>>().len() > 1;
     if compact || (kind == "TRACK_LIST" && !mixed) {
         let grid = if compact { Grid::Compact } else { Grid::Tracks };
-        return Some(col().w_full().gap(14.0).child(header(si, &row_key, &title, None, view_all, false)).child(row_grid(si, &title, &items, w, grid)));
+        let mut head = row().w_full().items_center().gap(8.0);
+        if let Some(t_el) = section_title(si, &title, None) {
+            head = head.child(t_el);
+        }
+        head = head.child(spacer());
+        if let Some(va) = view_all_button(si, &title, view_all) {
+            head = head.child(va);
+        }
+        return Some(col().w_full().gap(14.0).child(head).child(row_grid(si, &title, &items, w, grid)));
     }
-    let cards = card_row(si, &row_key, &title, &items, w, kind == "MULTIPLE_TOP_PROMOTIONS")?;
-    Some(col().w_full().gap(14.0).child(header(si, &row_key, &title, sec.get("header").filter(|h| h.is_object()), view_all, true)).child(cards))
+    let cards = card_items(si, &title, &items, w, kind == "MULTIPLE_TOP_PROMOTIONS");
+    let title_el = section_title(si, &title, sec.get("header").filter(|h| h.is_object()));
+    let trailing = view_all_button(si, &title, view_all);
+    carousel_row(&row_key, title_el, trailing, CarouselArrows::default(), cards)
 }
 
-fn header(si: usize, row_key: &str, title: &str, ctx: Option<&Value>, view_all: Option<String>, arrows: bool) -> El {
-    let mut r = row().w_full().items_center().gap(8.0);
+fn section_title(si: usize, title: &str, ctx: Option<&Value>) -> Option<El> {
     if let Some(it) = ctx {
         // A row based on an item ("Because you liked …"): its picture, the section's title small,
         // the item's name big; it opens the item (a track, its album).
@@ -324,46 +444,22 @@ fn header(si: usize, row_key: &str, title: &str, ctx: Option<&Value>, view_all: 
         if let Some(p) = target {
             c = c.on_press(move |s: &mut App| go(s, p.clone()));
         }
-        r = r.child(c);
+        Some(c)
     } else if !title.is_empty() {
-        r = r.child(views::heading(title, theme::SECTION));
+        Some(views::heading(title, theme::SECTION))
+    } else {
+        None
     }
-    r = r.child(spacer());
-    if arrows {
-        let key = row_key.to_string();
-        // Shown only while the row overflows, and inert (dimmed) at the end it can't move
-        // toward, as React's are. A row that fits keeps them in the accessibility tree,
-        // undrawn and disabled, so the inventory doesn't change with the window's width.
-        let (back, fwd) = can_scroll(&key);
-        // React's arrows carry no accessible name (lucide chevrons in bare buttons).
-        for (g, dir, can) in [(G::Back, -1.0f32, back), (G::Forward, 1.0, fwd)] {
-            let k = key.clone();
-            let b = el().key(format!("{key}-{}", if dir < 0.0 { "prev" } else { "next" })).role("button").size(32.0, 32.0).radius(16.0).items_center().justify_center();
-            let ink = if can { white(0.9) } else if back || fwd { white(0.3) } else { white(0.0) };
-            let b = if !can {
-                b.disabled(true)
-            } else {
-                b.fill(white(0.08)).hover(white(0.14)).press_scale(0.92).cursor(rune::Cursor::Pointer)
-                    .on_press(move |_: &mut App, tx: &mut Tx| {
-                        // A page at a time: the row's width plus a gap, so cards land aligned.
-                        if let Some(p) = ROWS.with(|m| m.borrow().get(&k).copied()) {
-                            let x = (p.offset[0] + dir * (p.viewport[0] + CARD_GAP)).clamp(0.0, p.max[0].max(0.0));
-                            tx.scroll_to(k.clone(), x, 0.0);
-                        }
-                    })
-            };
-            r = r.child(b.child(glyph(g, 18.0, ink)));
-        }
-    }
-    if let Some(path) = view_all {
-        let t2 = title.to_string();
-        r = r.child(theme::focusable(row().key(format!("home-viewall-{si}")).role("button").label("View all")).h(30.0).px(12.0).radius(15.0).items_center()
-            .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            // HomeSection: navigateToViewAll, the section's whole list in one grid.
-            .on_press(move |s: &mut App| go(s, Page::ViewAll(t2.clone(), path.clone(), None)))
-            .child(text("View all").font(t(13.0, 700.0)).color(white(0.6)).a11y_hidden()));
-    }
-    r
+}
+
+fn view_all_button(si: usize, title: &str, view_all: Option<String>) -> Option<El> {
+    let path = view_all?;
+    let t2 = title.to_string();
+    Some(theme::focusable(row().key(format!("home-viewall-{si}")).role("button").label("View all")).h(30.0).px(12.0).radius(15.0).items_center()
+        .hover(white(0.06)).cursor(rune::Cursor::Pointer)
+        // HomeSection: navigateToViewAll, the section's whole list in one grid.
+        .on_press(move |s: &mut App| go(s, Page::ViewAll(t2.clone(), path.clone(), None)))
+        .child(text("View all").font(t(13.0, 700.0)).color(white(0.6)).a11y_hidden()))
 }
 
 /// isMyTracksItem: the deep link to the user's collection of tracks, by its URI (whatever the
@@ -613,21 +709,11 @@ fn grid_row(key: String, it: &Value, title: &str, tracks: &Rc<[Value]>, grid: Gr
     line
 }
 
-/// One sideways-scrolling row of cards, as many whole cards as fit across the width.
-fn card_row(si: usize, row_key: &str, title: &str, items: &[Value], w: f32, promos: bool) -> Option<El> {
-    let cols = ((w + CARD_GAP) / (MIN_CARD + CARD_GAP)).floor().clamp(2.0, 8.0);
-    let cw = ((w - (cols - 1.0) * CARD_GAP) / cols).floor();
-    let key = row_key.to_string();
-    let k = key.clone();
-    let mut r = row().key(key.clone()).w_full().gap(CARD_GAP).items_start().scroll_x()
-        .on_scroll_offset(move |p| ROWS.with(|m| {
-            let was = m.borrow_mut().insert(k.clone(), p);
-            if was.as_ref().map(ways) != Some(ways(&p)) {
-                ARROWS.with(|a| a.set(a.get().wrapping_add(1)));
-            }
-        }));
+/// Builds the cards for one sideways-scrolling Home/Explore carousel row, sized to `w`.
+fn card_items(si: usize, title: &str, items: &[Value], w: f32, promos: bool) -> Vec<El> {
+    let cw = carousel_card_width(w);
     let tracks = section_tracks(items);
-    let mut n = 0;
+    let mut cards = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
         let ck = format!("home-{si}-{i}");
         let kind = data::kind(it);
@@ -655,11 +741,10 @@ fn card_row(si: usize, row_key: &str, title: &str, items: &[Value], w: f32, prom
             })
         };
         if let Some(cd) = card {
-            r = r.child(cd);
-            n += 1;
+            cards.push(cd);
         }
     }
-    (n > 0).then_some(r)
+    cards
 }
 
 /// A track as a card: its cover, title and artists; pressing it plays the section's tracks
@@ -782,7 +867,7 @@ pub(crate) fn explore_icon_grid(si: usize, items: &[Value], w: f32) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::is_my_tracks;
+    use super::{CarouselArrows, carousel_card_width, carousel_row, is_my_tracks};
     use serde_json::json;
 
     #[test]
@@ -794,5 +879,13 @@ mod tests {
         assert!(is_my_tracks(&json!({"data": {"title": "My Tracks"}})));
         assert!(!is_my_tracks(&json!({"type": "TRACK", "data": {"title": "My Tracks", "id": 5}})));
         assert!(!is_my_tracks(&json!({"data": {"title": "My Tracks", "uuid": "u"}})));
+    }
+
+    #[test]
+    fn carousel_helper_sizes_cards_and_skips_empty() {
+        assert!(carousel_row("empty", None, None, CarouselArrows::default(), vec![]).is_none());
+        let cw = carousel_card_width(960.0);
+        assert!((170.0..=250.0).contains(&cw));
+        assert!(carousel_row("nonempty", None, None, CarouselArrows::default(), vec![rune::el()]).is_some());
     }
 }
