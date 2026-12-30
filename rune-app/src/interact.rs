@@ -413,9 +413,6 @@ pub fn toast_layer() -> Option<El> {
         return None;
     }
     let mut stack = col().gap(8.0).items_center();
-    // Toasts are built last, so an open menu or dialog has its glass first; the stack is glass
-    // only if what's left of the frame's blurs covers every toast, else it's all opaque.
-    let surface = theme::overlay_surfaces(theme::Overlay::Toast, v.len());
     for toast in v.iter() {
         let (dot_bg, dot) = match toast.kind {
             Kind::Success => (theme::success(), G::Check),
@@ -423,7 +420,7 @@ pub fn toast_layer() -> Option<El> {
             Kind::Info => (white(0.25), G::Check),
         };
         let id = toast.id;
-        let mut r = surface(row().key(format!("toast-{id}")).role("status").label(&toast.msg).gap(10.0).px(14.0).h(40.0).items_center())
+        let mut r = theme::overlay_surface(row().key(format!("toast-{id}")).role("status").label(&toast.msg).gap(10.0).px(14.0).h(40.0).items_center(), theme::Overlay::Toast)
             .child(el().size(18.0, 18.0).radius(9.0).fill(dot_bg).items_center().justify_center().child(glyph(dot, 12.0, white(0.98))))
             .child(text(toast.msg.clone()).font(t(13.0, 500.0)).color(white(0.92)).a11y_hidden());
         if let Some((label, action)) = &toast.action {

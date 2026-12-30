@@ -349,6 +349,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let stores = (data_version, interact::version(), home::version(), now_playing, art::failures(), theme::version());
     theme::set_ambient(ui::hue(now_playing.0));
     theme::begin_themed();
+    theme::set_blur_allowed(cx.blur_allowed() && !cx.system_reduced_transparency());
     // The root fills the window, so its width is the window's.
     let shell = cx.layout_with("root", |r| views::Shell::for_width(r[2])).unwrap_or_else(|| views::Shell::for_width(initial_size().0));
     // Until the saved sign-in has been checked (about 0.6 s, the keyring among it), neither the

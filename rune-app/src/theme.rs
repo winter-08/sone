@@ -8,6 +8,7 @@
 
 use crate::ui::white;
 use rune::{Color, El, oklch, oklcha};
+use rune_kit::{DialogMetrics, Kit, MenuMetrics, PaletteFocus, PaletteSeed, PopupBackdrop, PopupRowMetrics, Radius};
 
 /// The hue of the app's tinted darks.
 const HUE: f32 = 270.0;
@@ -28,18 +29,26 @@ thread_local! {
     static THEMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This frame's foreground is dark (a light theme, outside the players over artwork).
     static LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Backdrop blurs [`overlay_surface`] may still hand out this frame (see [`take_glass`]).
-    static GLASS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(rune::MAX_BACKDROP_BLURS) };
+    /// Whether Rune allows backdrop blurs this frame (`Cx::blur_allowed` and not Reduce Transparency).
+    static BLUR_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Small MRU cache of derived `rune_kit::Kit` bundles keyed by OKLab seed + glass state.
+    static KIT_CACHE: std::cell::RefCell<Vec<(KitKey, Kit)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Starts a window's frame: sets the hue the surfaces below are drawn in and gives the frame
-/// its full budget of glass surfaces. Every window's view calls it first, so neither the hue
-/// nor the budget carries over from another window's frame.
+/// Starts a window's frame: sets the hue the surfaces below are drawn in and resets frame-scoped
+/// theme flags. Every window's view calls it first, so state never carries over between windows.
 pub fn set_ambient(hue: f32) {
     AMBIENT.with(|a| a.set(hue));
-    GLASS_LEFT.with(|g| g.set(rune::MAX_BACKDROP_BLURS));
+    BLUR_ALLOWED.with(|b| b.set(true));
     THEMED.with(|t| t.set(false));
     LIGHT.with(|t| t.set(false));
+}
+
+/// Records whether backdrop blurs are allowed this frame (typically
+/// `cx.blur_allowed() && !cx.system_reduced_transparency()`). When false, frosted overlays and
+/// [`kit`] popups fall back to opaque surfaces.
+pub fn set_blur_allowed(allowed: bool) {
+    BLUR_ALLOWED.with(|b| b.set(allowed));
 }
 
 /// After [`set_ambient`], for the main window: its surfaces take the picked theme's background
@@ -205,40 +214,34 @@ pub fn glass_enabled() -> bool {
     *ON
 }
 
-/// Takes `n` of this frame's backdrop blurs, all or none. Rune blurs only the first
-/// `MAX_BACKDROP_BLURS` blurred elements a frame draws and draws the rest as their bare fill,
-/// which for glass would be a see-through tint; so a surface that doesn't get one here is drawn
-/// opaque instead. Overlays are added to the root in the order they're built, so handing them
-/// out in build order matches the order Rune counts them in (the page under them has none).
-fn take_glass(n: usize) -> bool {
-    glass_enabled()
-        && GLASS_LEFT.with(|g| {
-            let ok = g.get() >= n;
-            if ok {
-                g.set(g.get() - n);
-            }
-            ok
-        })
+/// Whether frosted glass overlays are active this frame: `SONE_GLASS != 0` and Rune allows blurs
+/// (neither `BlurPolicy` nor OS Reduce Transparency has suppressed them).
+pub fn glass_active() -> bool {
+    glass_enabled() && BLUR_ALLOWED.with(|b| b.get())
 }
 
-/// The opaque overlay surface: what `SONE_GLASS=0` and a surface past the blur budget draw.
+/// The opaque overlay surface: what `SONE_GLASS=0`, software blur suppression, or OS Reduce
+/// Transparency draws.
 fn opaque_surface(e: El) -> El {
     e.radius(RADIUS_OVERLAY).fill(overlay_bg()).border(1.0, white(0.08)).shadow(10.0, 30.0, black(0.5))
 }
 
-fn glass_surface(e: El, kind: Overlay) -> El {
+fn glass_tint(kind: Overlay, p: Palette, themed: bool, hue: f32) -> (f32, Color) {
     let (sigma, l, a) = glass(kind);
-    let hue = AMBIENT.with(|h| h.get());
-    if THEMED.with(|t| t.get()) {
-        let p = palette();
+    let fill = if themed {
         let l = if p.light { (p.l + 0.02).min(0.99) } else { surface_l(p.l, false, l) };
-        return e.radius(RADIUS_OVERLAY).backdrop_blur(sigma).fill(oklcha(l, p.c, p.h, a))
-            .gradient(white(0.035), white(0.0)).border_gradient(1.0, white(0.24), white(0.06))
-            .shadow(10.0, 30.0, black(0.45)).shadow(1.0, 3.0, black(0.25));
-    }
+        oklcha(l, p.c, p.h, a)
+    } else {
+        oklcha(l, TINT, hue, a)
+    };
+    (sigma, fill)
+}
+
+fn glass_surface(e: El, kind: Overlay) -> El {
+    let (sigma, fill) = glass_tint(kind, palette(), THEMED.with(|t| t.get()), AMBIENT.with(|h| h.get()));
     e.radius(RADIUS_OVERLAY)
         .backdrop_blur(sigma)
-        .fill(oklcha(l, TINT, hue, a))
+        .fill(fill)
         // a faint sheen falling off from the top, and a hairline lit from above
         .gradient(white(0.035), white(0.0))
         .border_gradient(1.0, white(0.24), white(0.06))
@@ -251,18 +254,107 @@ fn surface_as(e: El, kind: Overlay, glass: bool) -> El {
 }
 
 /// The background of anything that floats over the window: material, corners, hairline and
-/// shadow. Menus, submenus, the search dropdown, dialogs and the video quality menu all go
-/// through here, toasts through [`overlay_surfaces`], so changing the material is a change to
-/// this one place. Glass while the frame's blur budget lasts, opaque after it.
+/// shadow. Menus, submenus, the search dropdown, toasts, dialogs and the video quality menu all
+/// go through here, so changing the material is a change to this one place. Upstream Rune grows
+/// its backdrop-blur slab dynamically, so overlays use glass whenever [`glass_active`] is true
+/// and fall back to opaque otherwise.
 pub fn overlay_surface(e: El, kind: Overlay) -> El {
-    surface_as(e, kind, take_glass(1))
+    surface_as(e, kind, glass_active())
 }
 
-/// For `n` surfaces seen together (the toast stack): all glass if the budget covers all of
-/// them, else all opaque, so a stack never mixes the two.
-pub fn overlay_surfaces(kind: Overlay, n: usize) -> impl Fn(El) -> El {
-    let glass = take_glass(n);
-    move |e| surface_as(e, kind, glass)
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KitKey {
+    bg: [u32; 4],
+    accent: [u32; 4],
+    light: bool,
+    glass_tint: Option<(u32, [u32; 4])>,
+}
+
+#[allow(dead_code)]
+fn color_bits(c: Color) -> [u32; 4] {
+    c.to_oklab().map(f32::to_bits)
+}
+
+#[allow(dead_code)]
+fn cached_kit(bg: Color, accent: Color, light: bool, backdrop: Option<(f32, Color)>) -> Kit {
+    let key = KitKey {
+        bg: color_bits(bg),
+        accent: color_bits(accent),
+        light,
+        glass_tint: backdrop.map(|(s, c)| (s.to_bits(), color_bits(c))),
+    };
+    KIT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            if pos != 0 {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry);
+            }
+            return cache[0].1.clone();
+        }
+        let fg = oklch(if light { 0.2 } else { 0.985 }, 0.0, 0.0);
+        let mut k = Kit::from_palette_focus(PaletteSeed { bg, fg, accent }, PaletteFocus::Custom(fg.alpha(0.6)));
+        k.c.scrim = scrim();
+        k.c.danger.fg = danger();
+        k.c.danger.icon = danger();
+        k.c.success.fg = success();
+        k.c.success.icon = success();
+        k.radius = Radius { xs: 4.0, sm: 6.0, md: 8.0, lg: 10.0, xl: RADIUS_OVERLAY };
+        k.popover_escape = true;
+        let border = Some(fg.alpha(if backdrop.is_some() { 0.14 } else { 0.08 }));
+        k.metrics.popup_backdrop = backdrop.map(|(sigma, fill)| PopupBackdrop::tinted(sigma, fill));
+        k.metrics.dialog = Some(DialogMetrics {
+            radius: RADIUS_OVERLAY,
+            padding: 24.0,
+            border_width: 1.0,
+            border_color: border,
+            ..DialogMetrics::kit(&k)
+        });
+        k.metrics.menu = Some(MenuMetrics {
+            padding: 4.0,
+            standard_padding: 4.0,
+            border_width: 1.0,
+            border_color: border,
+            ..MenuMetrics::kit(&k)
+        });
+        k.metrics.popup_row = Some(PopupRowMetrics {
+            height: 32.0,
+            radius: inset_radius(4.0),
+            ..PopupRowMetrics::kit(&k)
+        });
+        cache.insert(0, (key, k.clone()));
+        if cache.len() > 4 {
+            cache.truncate(4);
+        }
+        k
+    })
+}
+
+/// Cached [`rune_kit::Kit`] derived from `t` via [`Kit::from_palette_focus`] with SONE's OKLCH
+/// ambient ground, focus ring, radii, and frosted [`PopupBackdrop`] (automatically opaque when
+/// [`glass_active`] is false). For the default theme (`ambient`), ground and glass tint follow
+/// the current frame's ambient hue (`set_ambient`).
+#[allow(dead_code)]
+pub fn kit(t: &Theme) -> Kit {
+    let p = palette_of(t);
+    let hue = AMBIENT.with(|h| h.get());
+    let bg = if p.ambient { surface(0.155, hue) } else { oklch(p.l, p.c, p.h) };
+    let backdrop = glass_active().then(|| glass_tint(Overlay::Menu, p, !p.ambient, hue));
+    cached_kit(bg, p.accent, p.light, backdrop)
+}
+
+/// Cached [`rune_kit::Kit`] for the active window frame: matches [`kit`] for [`current`], and
+/// also honours [`dark`] scopes (full-screen and video overlays over dark artwork on light themes).
+#[allow(dead_code)]
+pub fn current_kit() -> Kit {
+    let p = palette();
+    let hue = AMBIENT.with(|h| h.get());
+    let light = LIGHT.with(|t| t.get());
+    let themed = THEMED.with(|t| t.get()) && !(p.light && !light);
+    let bg = if themed { oklch(p.l, p.c, p.h) } else { surface(0.155, hue) };
+    let backdrop = glass_active().then(|| glass_tint(Overlay::Menu, p, themed, hue));
+    cached_kit(bg, p.accent, light, backdrop)
 }
 
 /// The corner radius of something inset `padding` points inside an overlay surface, so its
@@ -618,5 +710,44 @@ mod theme_tests {
         assert!(css.contains("--th-bg-base: #130F1A;"));
         assert!(css.contains("--th-on-accent: #000000;"));
         assert_eq!(shift("#000000", 10.0), "#1a1a1a");
+    }
+
+    #[test]
+    fn kit_derives_dark_light_ambient_and_backdrop() {
+        set_ambient(270.0);
+        set_blur_allowed(true);
+        let dark_kit = kit(&Theme::preset(0));
+        assert!(dark_kit.dark);
+        assert_eq!(dark_kit.c.bg_accent, color_of(PRESETS[0].1));
+        assert_eq!(dark_kit.radius.xl, RADIUS_OVERLAY);
+        assert!(dark_kit.popover_escape);
+        let backdrop = dark_kit.metrics.popup_backdrop.expect("frosted backdrop when blur allowed");
+        assert_eq!(backdrop.sigma, 24.0);
+        assert!(backdrop.fill.is_some());
+
+        // Ambient hue change updates the default theme's ground and glass tint.
+        set_ambient(120.0);
+        let shifted = kit(&Theme::preset(0));
+        assert_ne!(shifted.c.bg_base, dark_kit.c.bg_base);
+        assert_ne!(shifted.metrics.popup_backdrop, dark_kit.metrics.popup_backdrop);
+
+        // Disabling blur clears popup_backdrop to opaque.
+        set_blur_allowed(false);
+        let opaque = kit(&Theme::preset(0));
+        assert!(opaque.metrics.popup_backdrop.is_none());
+
+        // Light preset derives light Kit; dark() scope overrides current_kit() to dark.
+        set_blur_allowed(true);
+        let daylight = Theme::preset(10);
+        let light_kit = kit(&daylight);
+        assert!(!light_kit.dark);
+        assert_eq!(light_kit.c.bg_accent, color_of(PRESETS[10].1));
+        assert!(light_kit.metrics.popup_backdrop.is_some());
+
+        THEMED.with(|t| t.set(true));
+        LIGHT.with(|t| t.set(true));
+        let forced_dark = dark(current_kit);
+        assert!(forced_dark.dark);
+        set_ambient(HUE);
     }
 }

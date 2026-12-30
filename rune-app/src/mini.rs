@@ -235,8 +235,9 @@ impl Tier {
 fn view(s: &Mini, cx: &mut Cx<Mini>) -> El {
     let v = controller::view();
     let hue = ui::hue(v.track_id);
-    // This window's own frame: its hue and a fresh glass budget, nothing left from the main one.
+    // This window's own frame: its hue and blur state, nothing left from the main one.
     theme::set_ambient(hue);
+    theme::set_blur_allowed(cx.blur_allowed() && !cx.system_reduced_transparency());
     let (w, h) = cx.layout_with("mini-root", |r| (r[2].round(), r[3].round())).unwrap_or(SIZE);
     s.size.set((w, h));
     crate::shell::note_mini_size((w, h));
