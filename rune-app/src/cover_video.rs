@@ -4,54 +4,43 @@
 //! in the full-screen player. Settings > Playback > "Animated album covers" turns it off
 //! (`sone.videoCovers.v1` in the shell store, on by default as in React).
 //!
-//! Separate from music videos (video.rs): no audio branch, its own pipelines and surfaces.
+//! Separate from music videos (video.rs): no audio branch, backed by Rune's Linux `rune::Player`
+//! (`Player::video_only` with per-pipeline `autoplug-sort`, zero-copy `memory:DMABuf` GPU decode
+//! and automatic CPU fallback, and 3 s idle parking to `GST_STATE_NULL` when paused).
 //!
-//! - **Two slots, at most two pipelines.** `Page` is the album page's cover; `Now` is the
-//!   playing track's, shared by the drawer and the full player (they show the same track, and
-//!   the full player covers the drawer), so one decode serves both.
+//! - **Two slots, at most two players.** `Page` is the album page's cover; `Now` is the playing
+//!   track's, shared by the drawer and the full player (they show the same track, and the full
+//!   player covers the drawer), so one decode serves both.
 //! - **Nothing runs unless it shows.** `main::view` works out what each slot should play
-//!   ([`wants`]) from what is on screen: the album page with its cover scrolled into view and
-//!   no player over it, the drawer's cover column, the full player. The toggle off, `SONE_FX=0`,
-//!   the window off screen (`on_visibility`) or a failed cover all leave a slot empty, and an
-//!   empty slot has no pipeline and no download. A track change to another album, leaving the
-//!   page or closing the drawer/player stops it. While the window is unfocused a pipeline
-//!   pauses (kept, so focus resumes it at once) and the still shows: see [`showing`].
-//! - **Frames go to a surface, not through the view.** Each slot has a `NativeSurface` that
-//!   its element draws; a pushed frame wakes the window to draw, and no view or region runs for
-//!   it. The element is in the view only while its cover plays (one rebuild of the page or
-//!   drawer region when that starts or stops), since Rune redraws every frame a surface is on
-//!   screen. Rune has no partial redraw, so a playing cover redraws the window at the cover's frame
-//!   rate: `videorate` caps that at 30 frames/s (or the video's own rate, if lower).
-//! - **Decode at the drawn size.** The 640 file for covers drawn at up to 640 pixels, the 1280
-//!   one only above that (React's getTidalVideoUrl brackets), scaled in the pipeline to the
-//!   drawn pixels so the surface holds no more than is shown.
+//!   ([`wants`]) from what is on screen: the album page with its cover scrolled into view and no
+//!   player over it, the drawer's cover column, the full player. The toggle off, `SONE_FX=0`, the
+//!   window off screen (`on_visibility`) or a failed cover all leave a slot empty, and an empty
+//!   slot has no player and no download. A track change to another album, leaving the page or
+//!   closing the drawer/player stops it. While the window is unfocused a player pauses in place
+//!   without unmounting its `NativeSurface` (revision-aware dirty tracking settles to
+//!   `FrameOutcome::Unchanged`, and `rune::Player` parks its GStreamer pipeline after 3 s while
+//!   keeping the paused frame).
+//! - **Choose the right file variant.** The 640 file for covers drawn at up to 640 pixels, the
+//!   1280 one only above that (React's getTidalVideoUrl brackets); Vulkan samples the decoded
+//!   texture directly at the drawn rect (`SurfaceFit::Fill`) with partial-damage repaints.
 //! - **Download once, loop locally.** The mp4 is fetched with the backend's shared HTTP client
 //!   (`AppState::proxied_http`, what artwork and the video relay use, so the user's proxy
-//!   applies) into `$XDG_CACHE_HOME/sone-rune/covers`, and the pipeline plays the file: a loop
-//!   is a local seek to 0 on end of stream, not another download.
-//! - **The still cover shows** until the first frame, and for good after any error (logged
-//!   once per cover; that cover is not tried again this run).
+//!   applies) into `$XDG_CACHE_HOME/sone-rune/covers`, and `rune::Player::video_only` loops the
+//!   local file directly.
+//! - **The still cover shows** until the first frame (an empty `NativeSurface` draws transparent),
+//!   and for good after any error (logged once per cover; that cover is not tried again this run).
 
-use gstreamer as gst;
-use gstreamer_app as gst_app;
-use gstreamer_video as gst_video;
-use gst::prelude::*;
-use gst_video::prelude::*;
-use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
-use rune::{El, NativeSurface, Waker, el};
+use rune::{AdapterInfo, Cx, DeviceType, El, MediaSource, Player, PlayerState, RenderTier, RendererKind, Tracked, Waker, el};
+use sone_core::AppState;
 use sone_core::host::Manager;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use sone_core::AppState;
 
 /// The React localStorage key, kept in the shell store (rune-shell.json).
 const STORE_KEY: &str = "sone.videoCovers.v1";
-/// Frames per second at most: each frame redraws the whole window.
-const MAX_FPS: i32 = 30;
-/// Drawn sizes are rounded up to this many pixels, so a window resize renegotiates the scale
-/// at steps rather than on every pixel.
+/// Drawn sizes are rounded up to this many pixels, keeping `Want` stable across minor resizes.
 const PX_STEP: u32 = 32;
 /// Cached mp4s are pruned to this at startup, oldest first.
 const DISK_BUDGET: u64 = 200 * 1024 * 1024;
@@ -141,7 +130,7 @@ pub fn album_cover(page: &serde_json::Value) -> Option<&str> {
     [&page["album"]["videoCover"], &page["videoCover"]].into_iter().filter_map(|v| v.as_str()).find(|s| !s.is_empty())
 }
 
-/// A slot's pipeline (or download) as the lifecycle knows it.
+/// A slot's player (or download) as the lifecycle knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Running {
     pub want: Want,
@@ -155,7 +144,7 @@ pub enum Step {
     /// Start (replacing whatever runs: a new cover, or another file size of the same one).
     Start { want: Want, paused: bool },
     Stop,
-    /// The same file, drawn at another size: rescale in place.
+    /// The same file, drawn at another size.
     Resize(u32),
     Pause,
     Resume,
@@ -181,87 +170,163 @@ pub fn on() -> bool {
     enabled() && crate::fx::on()
 }
 
-/// Whether this process draws on a software renderer. Rune can't redraw part of a window, so a
-/// playing cover redraws all of it 30 times a second: a few percent of a core on a GPU, several
-/// whole cores on lavapipe. Rune doesn't say which adapter it picked, so this goes by what
-/// selects one: a Vulkan driver list naming only lavapipe (`wrap.sh`'s SONE_SOFTWARE_VULKAN),
-/// Mesa's software switch, or a machine with no GPU render node at all.
-pub fn software_renderer() -> bool {
-    static SOFTWARE: LazyLock<bool> = LazyLock::new(|| {
-        let env = |k: &str| std::env::var(k).ok();
-        let nodes = std::fs::read_dir("/dev/dri")
-            .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")))
-            .unwrap_or(false);
-        let software = software_from(env("VK_ICD_FILENAMES").or_else(|| env("VK_DRIVER_FILES")).as_deref(), env("LIBGL_ALWAYS_SOFTWARE").as_deref(), nodes);
-        if software {
-            log::info!("[cover] software rendering: animated covers are off unless turned on in Settings");
+// ------------------------------------------------------------------ GPU / software detection
+
+const RENDERER_UNKNOWN: u8 = 0;
+const RENDERER_HARDWARE: u8 = 1;
+const RENDERER_SOFTWARE: u8 = 2;
+
+/// Observed from `Cx::gpu_adapter_info()` / `Cx::render_tier()` / `Cx::renderer_kind()` via
+/// [`note_renderer`].
+static RENDERER_STATE: AtomicU8 = AtomicU8::new(RENDERER_UNKNOWN);
+
+/// Classifies whether Rune's active renderer is software-backed from `Cx` introspection:
+/// `DeviceType::Cpu` on `Cx::gpu_adapter_info()`, `RenderTier::is_software()` (`SoftwareCpu` /
+/// `SoftwareGpu`, e.g. lavapipe or WARP), or `RendererKind::Cpu`. Returns `None` while the
+/// window is still probing or unclassified in a headless runtime.
+fn classify_renderer(
+    adapter: Option<&AdapterInfo>,
+    tier: Option<RenderTier>,
+    kind: RendererKind,
+) -> Option<bool> {
+    if kind.is_cpu() || adapter.is_some_and(|a| a.device_type == DeviceType::Cpu) {
+        return Some(true);
+    }
+    if let Some(t) = tier {
+        return Some(t.is_software());
+    }
+    adapter.map(|_| false)
+}
+
+/// Classifies candidate adapters from `rune::gpu_adapters()` before any window `Cx` has reported
+/// its active adapter: software-only when no non-CPU adapter exists.
+fn adapters_are_software(adapters: &[AdapterInfo]) -> bool {
+    adapters.is_empty() || adapters.iter().all(|a| a.device_type == DeviceType::Cpu)
+}
+
+/// Captures Rune's active GPU adapter and render tier from `Cx` so [`software_renderer`] and the
+/// default animated-cover setting reflect the real renderer without env-var or `/dev/dri`
+/// heuristics. Safe to call every frame from `main::view`.
+#[allow(dead_code)] // Wired from `main::view` during Phase 2 integration.
+pub fn note_renderer<S>(cx: &Cx<S>) {
+    let adapter = cx.gpu_adapter_info();
+    let tier = cx.render_tier();
+    let kind = cx.renderer_kind();
+    let Some(is_sw) = classify_renderer(adapter, tier, kind) else { return };
+    let next = if is_sw { RENDERER_SOFTWARE } else { RENDERER_HARDWARE };
+    let prev = RENDERER_STATE.swap(next, Ordering::AcqRel);
+    if prev != next {
+        if is_sw {
+            let name = adapter.map(|a| a.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("software");
+            log::info!("[cover] software rendering ({name}, tier={tier:?}): animated covers are off unless turned on in Settings");
         }
-        software
-    });
-    *SOFTWARE
+        if USER_ENABLED.load(Ordering::Relaxed) == PREF_UNSET {
+            reconcile();
+        }
+    }
 }
 
-/// `software_renderer`'s rule: `icds` is the Vulkan driver list when one is forced, `mesa` is
-/// LIBGL_ALWAYS_SOFTWARE, `render_node` whether /dev/dri has a render node.
-fn software_from(icds: Option<&str>, mesa: Option<&str>, render_node: bool) -> bool {
-    let only_lavapipe = icds.is_some_and(|l| {
-        let mut files = l.split(':').filter(|f| !f.is_empty()).peekable();
-        files.peek().is_some() && files.all(|f| f.contains("lvp_icd"))
-    });
-    only_lavapipe || mesa.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) || !render_node
+/// Whether this process draws on a software renderer. Uses Rune's live `Cx::gpu_adapter_info()` /
+/// `Cx::render_tier()` / `Cx::renderer_kind()` once [`note_renderer`] has observed a window, and
+/// falls back to `rune::gpu_adapters()` before any window has rendered.
+pub fn software_renderer() -> bool {
+    match RENDERER_STATE.load(Ordering::Acquire) {
+        RENDERER_HARDWARE => false,
+        RENDERER_SOFTWARE => true,
+        _ => {
+            static FALLBACK: OnceLock<bool> = OnceLock::new();
+            *FALLBACK.get_or_init(|| {
+                let adapters = rune::gpu_adapters();
+                let software = adapters_are_software(&adapters);
+                if software {
+                    log::info!("[cover] software rendering (no hardware GPU adapter): animated covers are off unless turned on in Settings");
+                }
+                software
+            })
+        }
+    }
 }
 
-/// On unless the user said otherwise, except on a software renderer, where it is off unless the
-/// user turned it on.
-static ENABLED: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(crate::shell::store_get(STORE_KEY).and_then(|v| v.as_bool()).unwrap_or(!software_renderer())));
+const PREF_UNSET: u8 = 0;
+const PREF_OFF: u8 = 1;
+const PREF_ON: u8 = 2;
 
-/// Settings' "Animated album covers" (React videoCoversAtom, default on).
+/// Explicit user preference from `rune-shell.json` (`PREF_UNSET` defers to `!software_renderer()`).
+static USER_ENABLED: LazyLock<AtomicU8> = LazyLock::new(|| {
+    let pref = match crate::shell::store_get(STORE_KEY).and_then(|v| v.as_bool()) {
+        Some(true) => PREF_ON,
+        Some(false) => PREF_OFF,
+        None => PREF_UNSET,
+    };
+    AtomicU8::new(pref)
+});
+
+/// Settings' "Animated album covers" (React videoCoversAtom, default on unless software-rendered).
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    match USER_ENABLED.load(Ordering::Relaxed) {
+        PREF_ON => true,
+        PREF_OFF => false,
+        _ => !software_renderer(),
+    }
 }
 
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+    USER_ENABLED.store(if on { PREF_ON } else { PREF_OFF }, Ordering::Relaxed);
     crate::shell::store_set(STORE_KEY, serde_json::Value::Bool(on));
     log::info!("[cover] animated covers {}", if on { "on" } else { "off" });
     reconcile();
 }
 
-// ------------------------------------------------------------------ surfaces
+// ------------------------------------------------------------------ surfaces & reactivity
 
-static SURFACES: [OnceLock<NativeSurface>; 2] = [OnceLock::new(), OnceLock::new()];
+static WAKER: OnceLock<Waker> = OnceLock::new();
 
-fn surface(slot: Slot) -> &'static NativeSurface {
-    SURFACES[slot as usize].get_or_init(NativeSurface::new)
+/// Per-slot reactive invalidation token: read inside `showing` / `layer` so cached `pane` regions
+/// rebuild whenever a slot swaps `rune::Player` instances (new cover, variant upgrade, failure,
+/// stop), while pausing or resuming keeps the same `Player` mounted with zero rebuilds.
+static SLOT_REV: [LazyLock<Tracked<()>>; 2] = [
+    LazyLock::new(|| Tracked::new(())),
+    LazyLock::new(|| Tracked::new(())),
+];
+
+fn touch_slot(slot: Slot) {
+    Tracked::touch(&SLOT_REV[slot as usize]);
 }
 
-/// From the main window's setup: a pushed frame wakes it to draw.
+fn notify_ui() {
+    crate::controller::bump();
+    if let Some(w) = WAKER.get() {
+        w();
+    }
+}
+
+/// From the main window's setup: wakes the window immediately when a slot mounts, swaps, or stops
+/// its `rune::Player` (video frames themselves wake mounted windows directly via `El::video`).
 pub fn set_waker(w: Waker) {
-    for slot in [Slot::Page, Slot::Now] {
-        surface(slot).set_waker(w.clone());
-    }
+    let _ = WAKER.set(w);
 }
 
-/// The slot's pipeline has a frame and is playing: only then does a view lay [`layer`] over the
-/// still cover. Rune never counts a frame with a native surface in it as unchanged, so a
-/// surface on screen makes every frame the window runs for anything (the 200 ms tick, a
-/// position tick) a full redraw; a paused, loading or failed cover leaves it out and shows the
-/// still. Each change wakes the poll (`controller::bump`), so the view catches up.
+/// Whether `slot` currently has an active `rune::Player` to mount over the still cover.
+///
+/// Stays `true` while paused (unfocused): upstream `NativeSurface` uses revision-aware dirty
+/// tracking and settles to `FrameOutcome::Unchanged`, and `rune::Player` parks its GStreamer
+/// pipeline after 3 s while holding the last frame — eliminating unmount/remount churn. Before the
+/// first frame lands, `El::video` paints transparent so the still cover underneath stays visible.
 pub fn showing(slot: Slot) -> bool {
-    FRAMED[slot as usize].load(Ordering::Relaxed) && {
-        let m = M.lock().unwrap();
-        m.live[slot as usize].as_ref().is_some_and(|l| !l.paused)
-    }
+    let _ = *SLOT_REV[slot as usize];
+    M.lock().unwrap().live[slot as usize].as_ref().is_some_and(|l| l.player.is_some())
 }
 
-/// A frame has come from the slot's current pipeline.
-static FRAMED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-
-/// The element that shows `slot`'s frames, `side` points square with `radius` corners, to lay
-/// over the still cover while [`showing`].
+/// The element that shows `slot`'s `rune::Player`, `side` points square with `radius` corners,
+/// laid over the still cover while [`showing`].
 pub fn layer(slot: Slot, side: f32, radius: f32) -> El {
-    el().absolute(0.0, 0.0).size(side, side).radius(radius).clip_rounded(radius).a11y_hidden()
-        .native_surface(surface(slot), rune::SurfaceFit::Fill)
+    let _ = *SLOT_REV[slot as usize];
+    let player = M.lock().unwrap().live[slot as usize].as_ref().and_then(|l| l.player.clone());
+    let base = el().absolute(0.0, 0.0).size(side, side).radius(radius).clip_rounded(radius).a11y_hidden();
+    match player {
+        Some(p) => base.video(&p, rune::SurfaceFit::Fill),
+        None => base,
+    }
 }
 
 // ------------------------------------------------------------------ the lifecycle
@@ -269,15 +334,10 @@ pub fn layer(slot: Slot, side: f32, radius: f32) -> El {
 struct Live {
     want: Want,
     paused: bool,
-    /// Cleared when this pipeline is replaced or stopped: its callbacks and bus thread stop.
+    /// Cleared when this slot entry is replaced or stopped: ignores late downloads / callbacks.
     alive: Arc<AtomicBool>,
     /// None while the file downloads.
-    pipe: Option<Pipe>,
-}
-
-struct Pipe {
-    pipeline: gst::Pipeline,
-    filter: gst::Element,
+    player: Option<Player>,
 }
 
 #[derive(Default)]
@@ -290,8 +350,6 @@ struct Module {
 }
 
 static M: LazyLock<Mutex<Module>> = LazyLock::new(Default::default);
-/// Pipelines alive now (for the log and the tests of teardown).
-static PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 /// From `main::view`: what each slot should play now.
 pub fn sync(wants: [Option<Want>; 2]) {
@@ -330,8 +388,8 @@ pub fn set_focused(focused: bool) {
 fn reconcile() {
     let mut retired = Vec::new();
     let mut starts = Vec::new();
-    // whether what `showing` says may have changed
-    let mut changed = false;
+    let mut toggles: Vec<(Player, bool)> = Vec::new();
+    let mut touched = [false; 2];
     {
         let mut m = M.lock().unwrap();
         let gate = on() && !m.hidden;
@@ -347,32 +405,21 @@ fn reconcile() {
                         log::info!("[cover] stop {} {}", slot.name(), l.want.uuid);
                         retired.push(l);
                     }
-                    FRAMED[i].store(false, Ordering::Relaxed);
-                    surface(slot).clear();
-                    changed = true;
+                    touched[i] = true;
                 }
                 Step::Start { want, paused } => {
-                    let old = m.live[i].take();
-                    // Another cover: the still shows until its first frame. The same cover in
-                    // another size keeps its last frame until the new one comes.
-                    if old.as_ref().is_none_or(|o| o.want.uuid != want.uuid) {
-                        FRAMED[i].store(false, Ordering::Relaxed);
-                        surface(slot).clear();
+                    if let Some(old) = m.live[i].take() {
+                        retired.push(old);
                     }
-                    changed = true;
-                    retired.extend(old);
+                    touched[i] = true;
                     log::info!("[cover] start {} {} {}px of {}{}", slot.name(), want.uuid, want.px, want.variant, if paused { " (paused)" } else { "" });
                     let alive = Arc::new(AtomicBool::new(true));
                     starts.push((slot, want.clone(), alive.clone()));
-                    m.live[i] = Some(Live { want, paused, alive, pipe: None });
+                    m.live[i] = Some(Live { want, paused, alive, player: None });
                 }
                 Step::Resize(px) => {
                     if let Some(l) = m.live[i].as_mut() {
-                        log::info!("[cover] resize {} {px}px", slot.name());
                         l.want.px = px;
-                        if let Some(p) = &l.pipe {
-                            p.filter.set_property("caps", &scale_caps(px));
-                        }
                     }
                 }
                 Step::Pause | Step::Resume => {
@@ -380,9 +427,8 @@ fn reconcile() {
                     if let Some(l) = m.live[i].as_mut() {
                         log::info!("[cover] {} {}", if paused { "pause" } else { "resume" }, slot.name());
                         l.paused = paused;
-                        changed = true;
-                        if let Some(p) = &l.pipe {
-                            let _ = p.pipeline.set_state(if paused { gst::State::Paused } else { gst::State::Playing });
+                        if let Some(p) = &l.player {
+                            toggles.push((p.clone(), paused));
                         }
                     }
                 }
@@ -392,25 +438,36 @@ fn reconcile() {
     for l in retired {
         retire(l);
     }
-    if changed {
-        crate::controller::bump();
+    for (p, paused) in toggles {
+        if paused {
+            p.pause();
+        } else {
+            p.play();
+        }
     }
-    // (after the lock: a cached file launches its pipeline at once, which takes it)
+    let mut any_touched = false;
+    for slot in [Slot::Page, Slot::Now] {
+        if touched[slot as usize] {
+            touch_slot(slot);
+            any_touched = true;
+        }
+    }
+    if any_touched {
+        notify_ui();
+    }
+    // (after the lock: a cached file launches its player at once, which takes `M`)
     for (slot, want, alive) in starts {
         fetch(slot, want, alive);
     }
 }
 
-/// Stops a pipeline off the UI thread (going to Null joins its streaming threads).
+/// Retires a replaced or stopped `Player`: pauses immediately; dropping the last `Player` handle
+/// (once the view rebuilds) stops its background worker thread and tears down GStreamer off-UI.
 fn retire(l: Live) {
     l.alive.store(false, Ordering::Relaxed);
-    if let Some(p) = l.pipe {
-        std::thread::Builder::new().name("cover-stop".into()).spawn(move || {
-            let _ = p.pipeline.set_state(gst::State::Null);
-            drop(p);
-            let n = PIPELINES.fetch_sub(1, Ordering::Relaxed) - 1;
-            log::info!("[cover] pipeline down ({n} alive)");
-        }).ok();
+    if let Some(p) = l.player {
+        p.pause();
+        drop(p);
     }
 }
 
@@ -427,10 +484,9 @@ fn fail(slot: Slot, alive: &Arc<AtomicBool>, uuid: &str, why: &str) {
         }
     };
     if let Some(l) = gone {
-        FRAMED[slot as usize].store(false, Ordering::Relaxed);
-        surface(slot).clear();
         retire(l);
-        crate::controller::bump();
+        touch_slot(slot);
+        notify_ui();
     }
 }
 
@@ -455,7 +511,7 @@ fn file_name(uuid: &str, variant: u32) -> String {
     }
 }
 
-/// Fetches the cover's file if it isn't cached, then starts its pipeline (unless the slot
+/// Fetches the cover's file if it isn't cached, then starts its player (unless the slot
 /// moved on meanwhile).
 fn fetch(slot: Slot, want: Want, alive: Arc<AtomicBool>) {
     let path = cache_dir().join(file_name(&want.uuid, want.variant));
@@ -515,143 +571,58 @@ pub fn prune_disk_cache() {
     });
 }
 
-// ------------------------------------------------------------------ the pipeline
+// ------------------------------------------------------------------ rune::Player launch
 
-fn scale_caps(px: u32) -> gst::Caps {
-    // Width only: the height follows the picture's shape (covers are square), even for NV12.
-    gst::Caps::builder("video/x-raw").field("format", "NV12").field("width", (px & !1) as i32).field("pixel-aspect-ratio", gst::Fraction::new(1, 1)).build()
-}
-
-/// filesrc → decodebin (video only) → videorate (≤ 30 fps, dropping only) → videoscale →
-/// videoconvert (NV12) → appsink, on the system clock; no audio branch.
+/// Starts a looping, video-only `rune::Player` for the cached local mp4 file.
 fn launch(slot: Slot, want: &Want, alive: &Arc<AtomicBool>, path: &std::path::Path) {
-    if let Err(e) = try_launch(slot, want, alive, path) {
-        fail(slot, alive, &want.uuid, &e);
-    }
-}
-
-fn try_launch(slot: Slot, want: &Want, alive: &Arc<AtomicBool>, path: &std::path::Path) -> Result<(), String> {
-    crate::video::init()?;
-    let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|e| format!("{name}: {e}"));
-    let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
-    let src = gst::ElementFactory::make("uridecodebin").property("uri", uri.as_str())
-        .build().map_err(|e| format!("uridecodebin: {e}"))?;
-    // Never decode a sound track: stop autoplugging at it (its pad stays unlinked, which the
-    // demuxer tolerates while the picture's is linked).
-    src.connect("autoplug-continue", false, |args| {
-        let caps = args.get(2).and_then(|v| v.get::<gst::Caps>().ok());
-        let audio = caps.as_ref().and_then(|c| c.structure(0)).is_some_and(|s| s.name().starts_with("audio/"));
-        Some((!audio).to_value())
-    });
-    let rate = gst::ElementFactory::make("videorate").property("drop-only", true).property("max-rate", MAX_FPS)
-        .build().map_err(|e| format!("videorate: {e}"))?;
-    let scale = make("videoscale")?;
-    let convert = make("videoconvert")?;
-    let filter = gst::ElementFactory::make("capsfilter").property("caps", scale_caps(want.px)).build().map_err(|e| format!("capsfilter: {e}"))?;
-    let sink = gst_app::AppSink::builder().sync(true).max_buffers(1).enable_last_sample(false).build();
-    let (live, uuid) = (alive.clone(), want.uuid.clone());
-    let first = Arc::new(AtomicBool::new(true));
-    sink.set_callbacks(gst_app::AppSinkCallbacks::builder()
-        .new_sample(move |s| {
-            let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-            if !live.load(Ordering::Relaxed) {
-                return Err(gst::FlowError::Flushing);
-            }
-            if let Some((w, h)) = push(slot, &sample)
-                && first.swap(false, Ordering::Relaxed)
-            {
-                log::info!("[cover] first frame {} {uuid} {w}x{h}", slot.name());
-                // the view lays the surface over the still now (see `showing`)
-                FRAMED[slot as usize].store(true, Ordering::Relaxed);
-                crate::controller::bump();
-            }
-            Ok(gst::FlowSuccess::Ok)
-        })
-        .build());
-
-    let pipeline = gst::Pipeline::new();
-    pipeline.add_many([&src, &rate, &scale, &convert, &filter, sink.upcast_ref()]).map_err(|e| e.to_string())?;
-    gst::Element::link_many([&rate, &scale, &convert, &filter, sink.upcast_ref()]).map_err(|e| e.to_string())?;
-    let rate_sink = rate.static_pad("sink").ok_or("videorate has no sink pad")?;
-    src.connect_pad_added(move |_, pad| {
-        let video = pad.current_caps().and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/"))).unwrap_or(false);
-        if video && !rate_sink.is_linked() {
-            let _ = pad.link(&rate_sink);
-        }
-    });
-
+    let player = Player::video_only(MediaSource::File(path.to_path_buf()));
+    player.set_looping(true);
     let paused = {
         let mut m = M.lock().unwrap();
         match m.live[slot as usize].as_mut() {
             Some(l) if Arc::ptr_eq(&l.alive, alive) => {
-                // (drawn at another size while it downloaded)
-                if l.want.px != want.px {
-                    filter.set_property("caps", scale_caps(l.want.px));
-                }
-                l.pipe = Some(Pipe { pipeline: pipeline.clone(), filter: filter.clone() });
-                PIPELINES.fetch_add(1, Ordering::Relaxed);
+                l.player = Some(player.clone());
                 l.paused
             }
             // the slot moved on while this downloaded
-            _ => return Ok(()),
+            _ => return,
         }
     };
-    let bus = pipeline.bus().ok_or("no bus")?;
-    let (pl, live, uuid) = (pipeline.downgrade(), alive.clone(), want.uuid.clone());
-    std::thread::Builder::new().name("cover-bus".into()).spawn(move || watch(slot, bus, pl, live, uuid)).map_err(|e| e.to_string())?;
-    log::info!("[cover] pipeline up {} ({} alive)", slot.name(), PIPELINES.load(Ordering::Relaxed));
-    pipeline.set_state(if paused { gst::State::Paused } else { gst::State::Playing }).map_err(|e| format!("could not start: {e}"))?;
-    Ok(())
-}
-
-/// The bus, on its own thread while the pipeline lives: loop at the end, give up on an error.
-fn watch(slot: Slot, bus: gst::Bus, pipeline: gst::glib::WeakRef<gst::Pipeline>, alive: Arc<AtomicBool>, uuid: String) {
-    use gst::MessageView as M;
-    while alive.load(Ordering::Relaxed) {
-        let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else { continue };
-        let Some(pl) = pipeline.upgrade() else { break };
-        match msg.view() {
-            M::Eos(_) => {
-                let _ = pl.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::ZERO);
-            }
-            M::Error(e) => {
-                log::debug!("[cover] {:?}", e.debug());
-                drop(pl);
-                fail(slot, &alive, &uuid, &e.error().to_string());
-                break;
+    if !paused {
+        player.play();
+    }
+    // Never capture `player` in the waker closure (that would form an `Arc<Shared>` cycle); look
+    // up the slot's current player via `M` outside `Player`'s locks.
+    let (live, uuid) = (alive.clone(), want.uuid.clone());
+    let first_ready = Arc::new(AtomicBool::new(true));
+    player.set_waker(Arc::new(move || {
+        if !live.load(Ordering::Relaxed) {
+            return;
+        }
+        let current = {
+            let m = M.lock().unwrap();
+            m.live[slot as usize]
+                .as_ref()
+                .filter(|l| Arc::ptr_eq(&l.alive, &live))
+                .and_then(|l| l.player.clone())
+        };
+        let Some(p) = current else { return };
+        match p.state() {
+            PlayerState::Failed(err) => fail(slot, &live, &uuid, &err),
+            PlayerState::Ready | PlayerState::Playing => {
+                if let Some((w, h)) = p.natural_size()
+                    && first_ready.swap(false, Ordering::Relaxed)
+                {
+                    log::info!("[cover] ready {} {uuid} {w}x{h} ({:?})", slot.name(), p.decode_path());
+                }
             }
             _ => {}
         }
+    }));
+    if alive.load(Ordering::Relaxed) {
+        touch_slot(slot);
+        notify_ui();
     }
-}
-
-/// Copies an NV12 frame, tightly packed, into the slot's surface; its size.
-fn push(slot: Slot, sample: &gst::Sample) -> Option<(u32, u32)> {
-    let (buffer, caps) = (sample.buffer()?, sample.caps()?);
-    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
-    if info.format() != gst_video::VideoFormat::Nv12 {
-        return None;
-    }
-    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
-    let (w, h) = ((info.width() & !1) as usize, (info.height() & !1) as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut planes = [Vec::with_capacity(w * h), Vec::with_capacity(w * h / 2)];
-    for (p, rows) in [(0usize, h), (1, h / 2)] {
-        let data = frame.plane_data(p as u32).ok()?;
-        let stride = frame.plane_stride()[p] as usize;
-        for r in 0..rows {
-            planes[p].extend_from_slice(&data[r * stride..r * stride + w]);
-        }
-    }
-    let c = info.colorimetry();
-    let matrix = if c.matrix() == gst_video::VideoColorMatrix::Bt601 { Matrix::Bt601 } else { Matrix::Bt709 };
-    let format = if c.range() == gst_video::VideoColorRange::Range0_255 { Format::Nv12Full } else { Format::Nv12Video };
-    static IDS: AtomicU64 = AtomicU64::new(0);
-    let frame = ByteFrame { width: w as u32, height: h as u32, format, color: ColorInfo { matrix, transfer: Transfer::Srgb, ..ColorInfo::default() }, planes };
-    surface(slot).push_bytes(frame, IDS.fetch_add(1, Ordering::Relaxed) + 1).ok()?;
-    Some((w as u32, h as u32))
 }
 
 #[cfg(test)]
@@ -659,19 +630,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn software_rendering_is_recognised() {
-        use super::software_from;
-        // a GPU machine with nothing forced
-        assert!(!software_from(None, None, true));
-        // wrap.sh's SONE_SOFTWARE_VULKAN: only lavapipe's driver file
-        assert!(software_from(Some("/nix/store/x-mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"), None, true));
-        // a forced list that still has a hardware driver
-        assert!(!software_from(Some("/a/nvidia_icd.json:/b/lvp_icd.x86_64.json"), None, true));
-        assert!(!software_from(Some(""), None, true));
-        // Mesa's switch, and a machine without a render node
-        assert!(software_from(None, Some("1"), true));
-        assert!(!software_from(None, Some("0"), true));
-        assert!(software_from(None, None, false));
+    fn renderer_classification_uses_gpu_adapter_and_tier() {
+        let cpu = AdapterInfo::new(DeviceType::Cpu, rune::wgpu::Backend::Vulkan);
+        let dgpu = AdapterInfo::new(DeviceType::DiscreteGpu, rune::wgpu::Backend::Vulkan);
+        let igpu = AdapterInfo::new(DeviceType::IntegratedGpu, rune::wgpu::Backend::Vulkan);
+
+        assert_eq!(classify_renderer(None, None, RendererKind::Gpu), None);
+        assert_eq!(classify_renderer(None, None, RendererKind::Cpu), Some(true));
+        assert_eq!(classify_renderer(Some(&cpu), None, RendererKind::Gpu), Some(true));
+        assert_eq!(classify_renderer(Some(&dgpu), Some(RenderTier::HardwareGpu), RendererKind::Gpu), Some(false));
+        assert_eq!(classify_renderer(Some(&igpu), None, RendererKind::Gpu), Some(false));
+        assert_eq!(classify_renderer(None, Some(RenderTier::SoftwareGpu), RendererKind::Gpu), Some(true));
+        assert_eq!(classify_renderer(None, Some(RenderTier::SoftwareCpu), RendererKind::Gpu), Some(true));
+        assert_eq!(classify_renderer(None, Some(RenderTier::HardwareGpu), RendererKind::Gpu), Some(false));
+
+        assert!(adapters_are_software(&[]));
+        assert!(adapters_are_software(std::slice::from_ref(&cpu)));
+        assert!(!adapters_are_software(&[dgpu, cpu]));
+    }
+
+    #[test]
+    fn note_renderer_reads_cx_render_tier() {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_, cx| {
+                note_renderer(cx);
+                el()
+            },
+            (200.0, 100.0),
+            rune::Env::default(),
+        );
+        rt.set_render_tier(Some(RenderTier::SoftwareGpu));
+        rt.frame(0.0);
+        assert!(software_renderer());
+
+        rt.set_render_tier(Some(RenderTier::HardwareGpu));
+        rt.frame(1.0 / 60.0);
+        assert!(!software_renderer());
+
+        RENDERER_STATE.store(RENDERER_UNKNOWN, Ordering::Release);
     }
 
     #[test]

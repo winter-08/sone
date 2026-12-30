@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 
 const CONTROLS_IDLE: Duration = Duration::from_secs(3);
 
+/// Repeating opacity pulse for the video loading indicator (zero heap allocation).
+const LOADING_PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.35),
+    rune::Beat::new(0.5).opacity(1.0),
+    rune::Beat::new(1.0).opacity(0.35),
+];
+
 /// A video as a queue item (itemHelpers videoToTrack): `itemType: "video"` is what makes the
 /// controller play it through video.rs.
 pub fn video_track(d: &Value) -> Value {
@@ -284,10 +291,8 @@ pub fn overlay(s: &App, v: &View) -> Option<El> {
                 .child(text("Unable to play this video").font(t(14.0, 500.0)).color(white(0.6))));
         }
         Some(video::State::Loading) | None => {
-            static PULSE: std::sync::OnceLock<Vec<rune::Beat>> = std::sync::OnceLock::new();
-            let beats = PULSE.get_or_init(|| (0..=3600).map(|i| rune::Beat::new(i as f64 * 0.5).opacity(if i % 2 == 0 { 0.35 } else { 1.0 })).collect());
             layer = layer.child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center().justify_center().a11y_hidden()
-                .child(el().key("video-loading").sequence(rune::Sequence::new(beats)).child(glyph(G::Loader, 40.0, white(0.9)))));
+                .child(el().key("video-loading").sequence(rune::Sequence::new(LOADING_PULSE).repeating()).child(glyph(G::Loader, 40.0, white(0.9)))));
         }
         _ => {}
     }
@@ -375,5 +380,13 @@ mod tests {
         assert_eq!(image_id(&json!({"imageId": null, "image": "c-d"})), Some("c-d"));
         assert_eq!(video_track(&json!({"id": 1, "image": "c-d"}))["imageId"], "c-d");
         assert_eq!(image_id(&json!({"imageId": ""})), None);
+    }
+
+    #[test]
+    fn loading_pulse_uses_repeating_const_sequence() {
+        let seq = rune::Sequence::new(LOADING_PULSE).repeating();
+        assert_eq!(LOADING_PULSE.len(), 3);
+        assert_eq!(seq.duration(), 1.0);
+        assert_eq!(seq.rest().opacity, 0.35);
     }
 }

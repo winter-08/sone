@@ -11,7 +11,13 @@
 //! picture share GStreamer's clock, which keeps them in sync. Nothing redraws between frames,
 //! and a paused video draws nothing at all.
 //!
-//! Rune's own `Player` covers macOS only, so this is the Linux path; the surface is the same.
+//! Kept on SONE's dedicated `playbin3` pipeline rather than `rune::Player`: TIDAL's HLS music
+//! videos rely on `playbin3` + `hlsdemux2` `start-bitrate = 50_000_000` (starting at High instead
+//! of 180p/360p), `appsink` `render-delay = 12 ms` + `qos` for 120 Hz A-V pacing, `SONE_VIDEO_TRACE`
+//! per-frame PTS telemetry, and paused-preroll quality-switch start-seeks. HW decoders are demoted
+//! to `Rank::MARGINAL` (not `Rank::NONE`) so `playbin3` picks `avdec_h264` (`PRIMARY`) while
+//! `rune::Player`'s per-pipeline `autoplug-sort` in `cover_video.rs` can still promote matching-GPU
+//! zero-copy `memory:DMABuf` decoders.
 
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -112,17 +118,23 @@ fn user_ranked_features(env: Option<&str>) -> std::collections::HashSet<&str> {
         .collect()
 }
 
-/// GStreamer, with the decoder ranks above; animated covers (cover_video.rs) share it.
-pub(crate) fn init() -> Result<(), String> {
+/// GStreamer initialization for music videos (`playbin3`).
+fn init() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
         gst::init().map_err(|e| e.to_string())?;
-        // Software decoding. TIDAL's videos stop at 1080p H.264, which libav decodes for about
-        // 1% of a core here, while GPU decoders (`nvcodec` across 1.22 `*sldec` / 1.24+
-        // `nvautogpu*` / `nv*dec`, VA-API, QSV, V4L2, Vulkan) cost more: every frame is copied
-        // back from the GPU on the CPU (6-7% at 720p) because `NativeSurface` takes bytes, and a
+        // Software decoding for `playbin3`. TIDAL's videos stop at 1080p H.264, which libav
+        // decodes for about 1% of a core here, while GPU decoders (`nvcodec` across 1.22 `*sldec`
+        // / 1.24+ `nvautogpu*` / `nv*dec`, VA-API, QSV, V4L2, Vulkan) cost more on this CPU-bytes
+        // `appsink` path: every frame is copied back from the GPU on the CPU (6-7% at 720p) and a
         // CUDA/VA context adds ~130-300 MB (measured 2026-11-09 with video_check.py, and upstream
-        // 8ea067dc). `SONE_VIDEO_HW=1` keeps GStreamer's natural ranks; features named in
+        // 8ea067dc).
+        //
+        // Demote to `Rank::MARGINAL` (64) rather than `Rank::NONE` (0): `playbin3` still picks
+        // `avdec_h264` (`PRIMARY` = 256) strictly ahead of `MARGINAL`, while `decodebin` still
+        // includes `MARGINAL` factories in `autoplug-sort` so `cover_video.rs`'s `rune::Player`
+        // can promote matching-GPU zero-copy `memory:DMABuf` decoders per pipeline.
+        // `SONE_VIDEO_HW=1` keeps GStreamer's natural ranks; features named in
         // `GST_PLUGIN_FEATURE_RANK` keep the rank the user gave them.
         let hw = hw_decode_enabled(std::env::var("SONE_VIDEO_HW").ok().as_deref());
         if !hw {
@@ -143,7 +155,7 @@ pub(crate) fn init() -> Result<(), String> {
                         )
                     });
                 if is_hw && !user_named.contains(f.name().as_str()) {
-                    f.set_rank(gst::Rank::NONE);
+                    f.set_rank(gst::Rank::MARGINAL);
                 }
             }
         }
