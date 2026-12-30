@@ -163,7 +163,7 @@ pub fn page(s: &App) -> El {
         let pc = p.clone();
         actions = actions
             .child(action("pf-edit", "Edit profile", G::Pencil).on_press(move |s: &mut App| open_editor(s, &pc)))
-            .child(action("pf-share", "Share", G::Share).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+            .child(action("pf-share", "Share", G::Share).on_press(move |_: &mut App, tx: &mut Tx| {
                 // The artist/profile share URL works whether or not a @handle is set.
                 tx.copy_rich(rune::ClipboardContent::new(format!("https://tidal.com/artist/{aid}/u")));
                 crate::interact::toast("Copied share link to clipboard".into(), crate::interact::Kind::Success);
@@ -202,7 +202,7 @@ pub fn page(s: &App) -> El {
         let arrow = |key: &'static str, label: &'static str, g: G, dir: f32, can: bool| {
             let b = theme::focusable(el().key(key).role("button").label(label)).size(32.0, 32.0).radius(16.0).items_center().justify_center();
             let b = if can {
-                b.fill(white(0.08)).hover(white(0.14)).press_scale(0.92).cursor(rune::Cursor::Pointer).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+                b.fill(white(0.08)).hover(white(0.14)).press_scale(0.92).cursor(rune::Cursor::Pointer).on_press(move |_: &mut App, tx: &mut Tx| {
                     if let Some(p) = *CAROUSEL_AT.lock().unwrap() {
                         tx.scroll_to(CAROUSEL, (p.offset[0] + dir * (p.viewport[0] + CARD_GAP)).clamp(0.0, p.max[0].max(0.0)), 0.0);
                     }
@@ -571,7 +571,7 @@ fn editor_dialog(s: &App) -> Option<El> {
         .child(row().gap(16.0).items_center().child(avatar)
             .child(col().gap(4.0).child(text("Profile picture").font(t(13.0, 650.0)).color(white(0.92)))
                 .child(row().gap(8.0).items_center()
-                    .child(link("pf-pic-choose", "Choose profile picture", false).on_press_tx(choose_picture))
+                    .child(link("pf-pic-choose", "Choose profile picture", false).on_press(choose_picture))
                     .child(text("·").font(t(13.0, 500.0)).color(white(0.4)))
                     .child(link("pf-pic-delete", "Delete", true).on_press(delete_picture)))))
         .child(labelled_field("Name", edit_input(&e.name, "pf-name", "Name", edit_field!(name))))

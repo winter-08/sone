@@ -13,7 +13,7 @@ let
     patches = (o.patches or [ ]) ++ [ ./patches/gst-adaptivedemux2-stop-context.patch ];
   });
   gst = with pkgs.gst_all_1; [ gstreamer gst-plugins-base good gst-plugins-bad gst-libav ];
-  dlopenLibs = with pkgs; [ wayland libxkbcommon vulkan-loader libGL libx11 libxcursor libxi libxrandr fontconfig freetype ];
+  dlopenLibs = with pkgs; [ wayland libxkbcommon vulkan-loader libGL libx11 libxcb libxcursor libxi libxrandr fontconfig freetype ];
   runtime = dlopenLibs ++ (with pkgs; [ alsa-lib dbus ]);
 in
 (pkgs.mkShell.override {

@@ -649,7 +649,7 @@ fn push(slot: Slot, sample: &gst::Sample) -> Option<(u32, u32)> {
     let matrix = if c.matrix() == gst_video::VideoColorMatrix::Bt601 { Matrix::Bt601 } else { Matrix::Bt709 };
     let format = if c.range() == gst_video::VideoColorRange::Range0_255 { Format::Nv12Full } else { Format::Nv12Video };
     static IDS: AtomicU64 = AtomicU64::new(0);
-    let frame = ByteFrame { width: w as u32, height: h as u32, format, color: ColorInfo { matrix, transfer: Transfer::Srgb }, planes };
+    let frame = ByteFrame { width: w as u32, height: h as u32, format, color: ColorInfo { matrix, transfer: Transfer::Srgb, ..ColorInfo::default() }, planes };
     surface(slot).push_bytes(frame, IDS.fetch_add(1, Ordering::Relaxed) + 1).ok()?;
     Some((w as u32, h as u32))
 }

@@ -19,6 +19,7 @@
   vulkan-loader,
   libGL,
   libx11,
+  libxcb,
   libxcursor,
   libxi,
   libxrandr,
@@ -33,9 +34,9 @@ let
     patches = (o.patches or [ ]) ++ [ ./patches/gst-adaptivedemux2-stop-context.patch ];
   });
   gst = with gst_all_1; [ gstreamer gst-plugins-base good gst-plugins-bad gst-libav ];
-  # Opened with dlopen by Rune (winit, wgpu, font loading), so they are added to RUNPATH in
+  # Opened with dlopen by Rune (Wayland/X11, Vulkan, font loading), so they are added to RUNPATH in
   # postFixup (after shrink-rpath) instead of polluting LD_LIBRARY_PATH for child processes.
-  dlopenLibs = [ wayland libxkbcommon vulkan-loader libGL libx11 libxcursor libxi libxrandr fontconfig freetype ];
+  dlopenLibs = [ wayland libxkbcommon vulkan-loader libGL libx11 libxcb libxcursor libxi libxrandr fontconfig freetype ];
   runtime = dlopenLibs ++ [ alsa-lib dbus ];
   appId = "sone";
   icons = src + "/core/icons";
@@ -67,19 +68,9 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps {
       cargoLock = ./Cargo.lock;
       outputHashes = {
-        "git+https://github.com/anomalyco/rune?rev=f54cbcfa84d995d339c243a579218f5062c940b5#f54cbcfa84d995d339c243a579218f5062c940b5" =
-          "sha256-TMvYkPdtp3eIU/CnQyH+diMgS/bhhHlK/zehdvYTcAU=";
+        "git+https://github.com/anomalyco/rune?rev=ecc7977241d0bd32b388964981026fdd858729eb#ecc7977241d0bd32b388964981026fdd858729eb" =
+          "sha256-LRt53tRAEZZjOXBA2Xnjd2vAqD+IItDFJi8ATtAzwi8=";
       };
-      # Rune vendors published crates (vendor/winit and others) with the Cargo.toml.orig that
-      # `cargo package` left in them, and crane packages each crate again, which refuses that
-      # reserved name. rune-text also includes Inter TTFs via `../../../rune/assets/`, which
-      # resolves to `../../../rune-0.0.1/assets/` once crane splits the git checkout per crate.
-      overrideVendorGitCheckout = _: drv: drv.overrideAttrs (o: {
-        postPatch = (o.postPatch or "") + ''
-          find . -name Cargo.toml.orig -delete
-          find . -path '*/fonts/default_fonts.rs' -exec sed -i 's|\.\./\.\./\.\./rune/assets/|../../../rune-0.0.1/assets/|g' {} +
-        '';
-      });
     };
     postUnpack = ''
       cd $sourceRoot/rune-app

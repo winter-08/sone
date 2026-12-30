@@ -171,7 +171,7 @@ pub fn page(s: &App, uuid: &str, v: &View) -> El {
     let share_uuid = uuid.to_string();
     let item = json!({"type": "PLAYLIST", "data": d.clone()});
     actions = actions
-        .child(header_btn("pl-share", "Share playlist", "Share", G::Share, false).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+        .child(header_btn("pl-share", "Share playlist", "Share", G::Share, false).on_press(move |_: &mut App, tx: &mut Tx| {
             tx.copy_rich(rune::ClipboardContent::new(format!("https://tidal.com/playlist/{share_uuid}")));
             interact::toast("Copied share link to clipboard".into(), Kind::Success);
         }))

@@ -303,7 +303,7 @@ pub fn overlay(s: &App, v: &View) -> Option<El> {
         .child(col().shrink().min_w(0.0).gap(2.0).child(title_row)
             .child(text(info.artist.clone()).font(t(13.0, 400.0)).color(white(0.6)).truncate()))
         .child(spacer())
-        .child(btn("video-minimize", "Minimize video", G::ChevronDown, 22.0, white(0.7)).on_press_tx(|s: &mut App, tx: &mut Tx| minimize(s, tx)));
+        .child(btn("video-minimize", "Minimize video", G::ChevronDown, 22.0, white(0.7)).on_press(|s: &mut App, tx: &mut Tx| minimize(s, tx)));
 
     // Bottom: seek with times; favourite | transport | volume, quality, fullscreen.
     let fav = interact::is_fav(Fav::Video, &info.id.to_string());
@@ -337,7 +337,7 @@ pub fn overlay(s: &App, v: &View) -> Option<El> {
             .child(ui::volume::<App>(v, "video-volume", 100.0))
             .child(quality)
             .child(btn("video-fullscreen", if p.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, if p.fullscreen { G::Minimize } else { G::Maximize }, 16.0, white(0.6))
-                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                .on_press(|s: &mut App, tx: &mut Tx| {
                     let on = !s.nav.video.fullscreen;
                     set_fullscreen(&mut s.nav.video, tx, on);
                 })));

@@ -235,7 +235,10 @@ pub fn window_options() -> rune::WindowOptions {
     let native = title_bar_mode() == TitleBarMode::System;
     NATIVE_FRAME.store(native, Ordering::Relaxed);
     let position = if std::env::var_os("SONE_WINDOW_SIZE").is_some() { None } else { saved_geometry().position };
-    rune::WindowOptions { borderless: !native, position, ..Default::default() }
+    let mut options = rune::WindowOptions::default();
+    options.borderless = !native;
+    options.position = position;
+    options
 }
 
 thread_local! {
@@ -671,12 +674,12 @@ pub fn title_bar() -> Option<El> {
         .gap(4.0)
         .items_center()
         .opacity(if FOCUSED.get() { 1.0 } else { 0.6 })
-        .child(bar_button("win-min", "Minimize", G::Minus, 14.0, false).on_press_tx(|_: &mut App, tx: &mut Tx| tx.minimize()))
-        .child(bar_button("win-max", if max { "Restore" } else { "Maximize" }, G::Square, 12.0, false).on_press_tx(|_: &mut App, tx: &mut Tx| {
+        .child(bar_button("win-min", "Minimize", G::Minus, 14.0, false).on_press(|_: &mut App, tx: &mut Tx| tx.minimize()))
+        .child(bar_button("win-max", if max { "Restore" } else { "Maximize" }, G::Square, 12.0, false).on_press(|_: &mut App, tx: &mut Tx| {
             toggled_maximized();
             tx.toggle_maximized()
         }))
-        .child(bar_button("win-close", "Close", G::Close, 14.0, true).on_press_tx(|_: &mut App, tx: &mut Tx| tx.close_window()));
+        .child(bar_button("win-close", "Close", G::Close, 14.0, true).on_press(|_: &mut App, tx: &mut Tx| tx.close_window()));
     Some(
         row()
             .key("title-bar")

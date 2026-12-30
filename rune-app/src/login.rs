@@ -99,7 +99,7 @@ fn primary(key: &str, label: &str, enabled: bool) -> El {
 /// A field's Paste button (React pasteTo): the clipboard's text replaces the field's.
 fn paste(key: &str, get: fn(&mut App) -> &mut TextEdit) -> El {
     theme::focusable(row().key(key.to_string()).role("button").label("Paste")).h(24.0).px(8.0).radius(6.0).items_center().hover(white(0.08)).cursor(rune::Cursor::Pointer)
-        .on_press_tx(move |_: &mut App, tx: &mut Tx| {
+        .on_press(move |_: &mut App, tx: &mut Tx| {
             tx.read_clipboard(move |s: &mut App, c: &rune::ClipboardContent, _| {
                 let t = c.text().trim().to_string();
                 if !t.is_empty() && s.nav.set.custom_login.is_some() {

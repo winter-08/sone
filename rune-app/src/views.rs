@@ -1348,7 +1348,7 @@ pub fn bar_extras(v: &View, shell: Shell, drawer: Option<Drawer>) -> El {
     // cover instead (bar_cover_action).
     if v.video.is_some() {
         let open = v.video_open;
-        r = r.child(icon::<App>("full", "Fullscreen player", G::Maximize).on_press_tx(move |s: &mut App, tx: &mut Tx| crate::video_ui::open_fullscreen(s, tx, open)));
+        r = r.child(icon::<App>("full", "Fullscreen player", G::Maximize).on_press(move |s: &mut App, tx: &mut Tx| crate::video_ui::open_fullscreen(s, tx, open)));
     }
     r
 }
@@ -1596,7 +1596,7 @@ fn album(id: u64, v: &View) -> El {
             header_btn("album-fav", if on { "Unfavorite album" } else { "Favorite album" }, if on { "Added" } else { "Add" }, if on { G::HeartFilled } else { G::Heart }, on)
                 .on_press(move |_: &mut App| crate::interact::toggle_fav(crate::interact::Fav::Album, aid.clone(), l.clone(), crate::interact::Say::Nothing))
         })
-        .child(header_btn("album-share", "Share album", "Share", G::Share, false).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+        .child(header_btn("album-share", "Share album", "Share", G::Share, false).on_press(move |_: &mut App, tx: &mut Tx| {
             tx.copy_rich(rune::ClipboardContent::new(format!("https://tidal.com/album/{id}")));
             crate::interact::toast("Copied share link to clipboard".into(), crate::interact::Kind::Success);
         }))
@@ -1697,7 +1697,7 @@ fn artist(id: u64, v: &View) -> El {
             }
             None => el(),
         })
-        .child(header_btn("artist-share", "Share", "Share", G::Share, false).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+        .child(header_btn("artist-share", "Share", "Share", G::Share, false).on_press(move |_: &mut App, tx: &mut Tx| {
             tx.copy_rich(rune::ClipboardContent::new(format!("https://tidal.com/artist/{id}")));
             crate::interact::toast("Copied share link to clipboard".into(), crate::interact::Kind::Success);
         }))
@@ -2115,7 +2115,7 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
     // NowPlayingDrawer's corner: the full-screen player (or the video, maximised), and close.
     let (is_video, video_open) = (v.video.is_some(), v.video_open);
     let corner = row().gap(2.0).items_center()
-        .child(icon::<App>("dr-full", if is_video { "Fullscreen video" } else { "Fullscreen player" }, G::Maximize).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .child(icon::<App>("dr-full", if is_video { "Fullscreen video" } else { "Fullscreen player" }, G::Maximize).on_press(move |s: &mut App, tx: &mut Tx| {
             if is_video {
                 crate::video_ui::open_fullscreen(s, tx, video_open);
             } else if controller::now_playing().0.is_some() {
@@ -2198,7 +2198,7 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
         // LyricsTab: the floating "Sync lyrics" button once the user scrolls away
         d = d.child(theme::focusable(row().key("ly-sync").role("button").label("Sync lyrics")).pin(None, None, Some(32.0), Some(16.0)).h(36.0).px(16.0).gap(8.0).radius(18.0).items_center()
             .fill(accent()).shadow(6.0, 18.0, theme::black(0.4)).cursor(rune::Cursor::Pointer).press_scale(0.95)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 *s.nav.lyrics_scrolled = false;
                 if let Some(i) = *s.nav.lyric_line {
                     scroll_lyrics_to(tx, i, false);
@@ -2231,7 +2231,7 @@ pub fn drawer(s: &App, v: &View, shell: Shell, drawer_h: f32) -> Option<El> {
     Some(d)
 }
 
-/// Synced (LRC) lines as (seconds, text); plain lyrics as untimed lines.
+// Synced (LRC) lines as (seconds, text); plain lyrics as untimed lines.
 
 /// LRC lines as React's parseLrc reads them: every `[mm:ss.xx]` tag on a line is a time for its
 /// text, lines without text are skipped, and the result is sorted by time.
@@ -2869,7 +2869,7 @@ fn mix_page(id: &str, title: &str, sub: &str, v: &View) -> El {
         .child(play_buttons(v, &source, play, shuf))
         .child(header_btn("mix-fav", if on { "Remove from favorites" } else { "Add to favorites" }, if on { "Added" } else { "Add" }, if on { G::HeartFilled } else { G::Heart }, on)
             .on_press(move |_: &mut App| crate::interact::toggle_fav(crate::interact::Fav::Mix, mid.clone(), l.clone(), crate::interact::Say::Nothing)))
-        .child(header_btn("mix-share", "Copy share link", "Share", G::Share, false).on_press_tx(move |_: &mut App, tx: &mut Tx| {
+        .child(header_btn("mix-share", "Copy share link", "Share", G::Share, false).on_press(move |_: &mut App, tx: &mut Tx| {
             tx.copy_rich(rune::ClipboardContent::new(format!("https://tidal.com/mix/{share_id}")));
             crate::interact::toast("Copied share link to clipboard".into(), crate::interact::Kind::Success);
         }))

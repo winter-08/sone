@@ -589,7 +589,7 @@ fn small_button(key: &str, label: &str, enabled: bool) -> El {
 /// A copy button that says "Copied" for 1.5 s after a press (the React copy flags).
 fn copy_button(f: &Form, key: &'static str, label: &str, content: String) -> El {
     let shown = if f.copied.is_some_and(|(k, _)| k == key) { "Copied" } else { label };
-    small_button(key, shown, true).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    small_button(key, shown, true).on_press(move |s: &mut App, tx: &mut Tx| {
         tx.copy_rich(rune::ClipboardContent::new(content.clone()));
         s.nav.set.copied = Some((key, Instant::now() + Duration::from_millis(1500)));
     })
@@ -1076,7 +1076,7 @@ fn discord_tab(s: &App) -> El {
         // field lost focus to the chip), and the field takes focus again with the caret after it.
         let chip = |key: &'static str, tag: &'static str| theme::focusable(row().key(key).role("button").label(tag)).h(26.0).px(10.0).radius(7.0).items_center()
             .fill(theme::accent().alpha(0.1)).border(1.0, theme::accent().alpha(0.3)).hover(theme::accent().alpha(0.2)).cursor(rune::Cursor::Pointer)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 insert_at_caret(&mut s.nav.set.discord_status, tag);
                 discord_changed(s);
                 tx.focus("dc-status", false);

@@ -61,6 +61,7 @@ pub fn frame(f: &rune::FrameEncoded) {
     let counter = match f.outcome() {
         rune::FrameOutcome::Drawn => &DRAWN,
         rune::FrameOutcome::Skipped => &SKIPPED,
+        rune::FrameOutcome::Unchanged => &UNCHANGED,
         _ => &UNCHANGED,
     };
     counter.fetch_add(1, Ordering::Relaxed);

@@ -353,7 +353,7 @@ fn push_sample(sh: &Arc<Shared>, sample: &gst::Sample) {
     let matrix = if c.matrix() == gst_video::VideoColorMatrix::Bt601 || (c.matrix() == gst_video::VideoColorMatrix::Unknown && h < 720) { Matrix::Bt601 } else { Matrix::Bt709 };
     let format = if c.range() == gst_video::VideoColorRange::Range0_255 { Format::Nv12Full } else { Format::Nv12Video };
     // Displayed as browsers and mpv do on an sRGB screen: no transfer conversion of its own.
-    let color = ColorInfo { matrix, transfer: Transfer::Srgb };
+    let color = ColorInfo { matrix, transfer: Transfer::Srgb, ..ColorInfo::default() };
     let id = sh.frames.fetch_add(1, Ordering::Relaxed) + 1;
     let pts = buffer.pts().map(|t| t.nseconds() as f64 / 1e6).unwrap_or(0.0);
     if let Err(e) = surface().push_bytes(ByteFrame { width: w as u32, height: h as u32, format, color, planes: [y, uv] }, id) {

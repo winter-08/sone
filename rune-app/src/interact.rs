@@ -623,7 +623,7 @@ fn mi(key: &str, label: &str, g: G, accent: bool, enabled: bool, on: impl Fn(&mu
         .child(glyph(g, 18.0, ic))
         .child(text(label.to_string()).font(t(14.0, 500.0)).color(fg).truncate().a11y_hidden());
     if enabled {
-        r = theme::focusable_row(r).hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press_tx(on);
+        r = theme::focusable_row(r).hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press(on);
     } else {
         r = r.opacity(0.4);
     }
@@ -644,7 +644,7 @@ fn hover_plain(s: &mut App, tx: &mut Tx) {
 fn mi_danger(key: &str, label: &str, on: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let red = theme::danger();
     theme::focusable_row(row().key(key.to_string()).role("button").label(label)).w_full().radius(MENU_ROW_R).px(16.0).h(40.0).gap(12.0).items_center()
-        .hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press_tx(on)
+        .hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press(on)
         .on_hover_change(|s: &mut App, inside, tx| if inside { hover_plain(s, tx) })
         .child(glyph(G::Trash, 18.0, red))
         .child(text(label.to_string()).font(t(14.0, 500.0)).color(red).a11y_hidden())

@@ -114,7 +114,13 @@ pub fn attach<S: 'static>(app: &mut rune::App<S>) {
         ..AppSpec::new("SONE Miniplayer", SIZE, Mini::new, view)
     };
     // Borderless: no compositor edges to resize by on Wayland, so the card has its own grip.
-    let options = rune::WindowOptions { borderless: true, always_on_top: true, resizable: true, visible: false, min_size: Some(MIN), max_size: Some(MAX), ..Default::default() };
+    let mut options = rune::WindowOptions::default();
+    options.borderless = true;
+    options.always_on_top = true;
+    options.resizable = true;
+    options.visible = false;
+    options.min_size = Some(MIN);
+    options.max_size = Some(MAX);
     let mini = rune::App::new(spec).on_close(|_, _| {
         if let Some(w) = WINDOW.get() {
             crate::shell::save_mini(w);
@@ -559,7 +565,7 @@ fn share(v: &View, size: f32, glyph_size: f32) -> El {
     let id = v.video.as_ref().map(|vi| ("video", vi.id)).or_else(|| v.current.as_ref().map(|c| ("track", c.id)));
     let b = button("mini-share", "Share", G::Share, white(0.7), size, glyph_size, true).help("Copy share link");
     match id {
-        Some((kind, id)) => b.on_press_tx(move |_: &mut Mini, tx: &mut Tx| {
+        Some((kind, id)) => b.on_press(move |_: &mut Mini, tx: &mut Tx| {
             let url = if kind == "track" { format!("https://tidal.com/track/{id}/u") } else { format!("https://tidal.com/video/{id}") };
             tx.copy_rich(rune::ClipboardContent::new(url));
             crate::interact::toast("Copied share link to clipboard".into(), crate::interact::Kind::Success);

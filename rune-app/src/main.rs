@@ -49,7 +49,7 @@ mod video_ui;
 mod views;
 mod viewall;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, Tracked, Tx, col, el, row};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Tracked, Tx, col, el, row};
 use sone_core::host::{AppHandle, Listener};
 use std::sync::OnceLock;
 use std::time::Duration;

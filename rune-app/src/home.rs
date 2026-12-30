@@ -344,7 +344,7 @@ fn header(si: usize, row_key: &str, title: &str, ctx: Option<&Value>, view_all: 
                 b.disabled(true)
             } else {
                 b.fill(white(0.08)).hover(white(0.14)).press_scale(0.92).cursor(rune::Cursor::Pointer)
-                    .on_press_tx(move |_: &mut App, tx: &mut Tx| {
+                    .on_press(move |_: &mut App, tx: &mut Tx| {
                         // A page at a time: the row's width plus a gap, so cards land aligned.
                         if let Some(p) = ROWS.with(|m| m.borrow().get(&k).copied()) {
                             let x = (p.offset[0] + dir * (p.viewport[0] + CARD_GAP)).clamp(0.0, p.max[0].max(0.0));
