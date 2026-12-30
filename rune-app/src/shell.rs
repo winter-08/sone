@@ -19,7 +19,7 @@ use crate::glyph::{G, glyph};
 use crate::ui::{t, white};
 use crate::views::{self, Page};
 use crate::{App, controller, interact, theme};
-use rune::{Cx, Drag, El, Phase, Tx, col, el, row, text};
+use rune::{Cursor, Cx, El, ResizeEdge, ResizeEdges, Tx, col, el, row, text};
 use serde_json::{Map, Value, json};
 use sone_core::host::Manager;
 use std::cell::{Cell, RefCell};
@@ -230,7 +230,9 @@ pub fn initial_size() -> (f32, f32) {
 }
 
 /// The main window's options: its frame per the title bar mode, and the saved position (X11;
-/// Wayland places windows itself).
+/// Wayland places windows itself). Borderless windows draw their own 8-edge `.window_resize()`
+/// strips, so Rune's server-side interior resize bands are disabled there and left on `Auto`
+/// for native-framed windows.
 pub fn window_options() -> rune::WindowOptions {
     let native = title_bar_mode() == TitleBarMode::System;
     NATIVE_FRAME.store(native, Ordering::Relaxed);
@@ -238,6 +240,9 @@ pub fn window_options() -> rune::WindowOptions {
     let mut options = rune::WindowOptions::default();
     options.borderless = !native;
     options.position = position;
+    if !native {
+        options = options.resize_edges(ResizeEdges::Never);
+    }
     options
 }
 
@@ -256,101 +261,85 @@ pub fn on_window(w: &rune::WindowHandle) {
 pub fn note_size(view: (f32, f32), zoom: f32) {
     let size = ((view.0 * zoom).round(), (view.1 * zoom).round());
     let mut g = GEOMETRY.lock().unwrap();
-    let by_edges = EDGE_AT.get().is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-    if g.size != Some(size) && keeps_size(PLACEMENT_KNOWN.load(Ordering::Relaxed), g.maximized, FULL_SCREEN.load(Ordering::Relaxed), g.size.is_some(), by_edges) {
+    let full = FULL_SCREEN.load(Ordering::Relaxed) || WINDOW_FULL_SCREEN.load(Ordering::Relaxed);
+    if g.size != Some(size) && keeps_size(maximized(), full) {
         g.size = Some(size);
     }
 }
 
-/// Whether a new content size is the one the window restores to. A full-screen window keeps
-/// the one it had. Where the platform says whether the window is maximized (X11 and others),
-/// any size of a restored window is. On Wayland the maximized flag is only a guess from the
-/// title bar's button (a maximize the compositor does itself isn't seen), so whatever it says,
-/// only a size the app gave the window counts: its first, or one its resize edges set.
-fn keeps_size(placement_known: bool, maximized: bool, full_screen: bool, have_size: bool, by_edges: bool) -> bool {
-    if full_screen {
-        return false;
-    }
-    if placement_known { !maximized } else { !have_size || by_edges }
+/// Whether a new content size is the one the window restores to. Maximized and full-screen
+/// windows keep the restored size they had before entering that state.
+fn keeps_size(maximized: bool, full_screen: bool) -> bool {
+    !maximized && !full_screen
 }
 
 /// Where the main window is, where the platform says (X11 and others; not Wayland). Called from
 /// the poll, at most every two seconds, and before saving.
 fn note_placement() {
     let Some(p) = MAIN.with_borrow(|m| m.as_ref().and_then(|w| w.placement())) else { return };
-    PLACEMENT_KNOWN.store(true, Ordering::Relaxed);
     let mut g = GEOMETRY.lock().unwrap();
-    g.maximized = p.maximized || p.full_screen;
-    if !g.maximized && !p.minimized {
+    let max_or_full = maximized() || p.maximized || p.full_screen;
+    if !max_or_full && !p.minimized {
         g.position = Some(p.position);
     }
 }
 
-fn maximized() -> bool {
-    GEOMETRY.lock().unwrap().maximized
+/// Compositor/WM-confirmed maximized state (updated from `Cx::is_maximized` and
+/// `Tx::window_maximized`, including on Wayland).
+static MAXIMIZED: AtomicBool = AtomicBool::new(false);
+
+fn sync_maximized(on: bool) {
+    MAXIMIZED.store(on, Ordering::Relaxed);
+    GEOMETRY.lock().unwrap().maximized = on;
 }
 
-/// The window is OS full screen for the full-screen or the video player (they toggle it with
-/// `Tx::toggle_full_screen`): no resize edges then, and its size isn't the one to restore.
+fn maximized() -> bool {
+    MAXIMIZED.load(Ordering::Relaxed)
+}
+
+/// The window is OS full screen for the full-screen or the video player: no resize edges then,
+/// and its size isn't the one to restore.
 static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Compositor/WM-confirmed OS full-screen state (updated from `Cx::is_full_screen`).
+static WINDOW_FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the OS has confirmed full screen since [`put_full_screen`]`(tx, true)` was requested.
+/// Lets [`full_screen_left`] detect an external WM exit without firing before the compositor
+/// acknowledges an entry request.
+static SEEN_FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+fn sync_window_state(maximized: bool, full_screen: bool) {
+    sync_maximized(maximized);
+    WINDOW_FULL_SCREEN.store(full_screen, Ordering::Relaxed);
+    if full_screen {
+        SEEN_FULL_SCREEN.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Called by the main window's view with whether a player holds the window full screen.
 pub fn set_full_screen(on: bool) {
     FULL_SCREEN.store(on, Ordering::Relaxed);
 }
 
-/// What a player last asked of the window (full screen or not), and when.
-static ASKED_FULL: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
-
-/// Whether the main window is OS full screen: what the platform says (X11 and others), else
-/// what a player last asked (Wayland hides it). Just after an ask, the ask: Rune carries the
-/// toggle out after the handler.
+/// Whether the main window is currently OS full screen, as confirmed by the window system
+/// (`Cx::is_full_screen`).
+#[allow(dead_code)]
 pub fn window_full_screen() -> bool {
-    let (asked, at) = *ASKED_FULL.lock().unwrap();
-    if at.is_some_and(|t| t.elapsed() < Duration::from_millis(750)) {
-        return asked;
-    }
-    MAIN.with_borrow(|m| m.as_ref().and_then(|w| w.placement())).map_or(asked, |p| p.full_screen)
+    WINDOW_FULL_SCREEN.load(Ordering::Relaxed)
 }
 
 /// For the video player's poll, which holds the window full screen: whether the window has left
-/// it from outside. Looked at once a second (the platform answers with a round trip).
+/// OS full screen from outside after entering it.
 pub fn full_screen_left() -> bool {
-    thread_local! {
-        static LOOKED: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
-    if LOOKED.get().is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-        return false;
-    }
-    LOOKED.set(Some(Instant::now()));
-    !window_full_screen()
+    SEEN_FULL_SCREEN.load(Ordering::Relaxed) && !WINDOW_FULL_SCREEN.load(Ordering::Relaxed)
 }
 
-/// Takes the main window full screen or back (React's `setFullscreen(on)`). Rune only toggles,
-/// so this toggles only when the window isn't that way already: a full screen the user left
-/// by a window-manager shortcut isn't entered again by the player closing.
+/// Takes the main window full screen or back directly (`Tx::set_full_screen`). Idempotent:
+/// leaving full screen when the user already exited via a window-manager shortcut is a no-op.
 pub fn put_full_screen(tx: &mut Tx, on: bool) {
-    if window_full_screen() != on {
-        tx.toggle_full_screen();
-    }
-    *ASKED_FULL.lock().unwrap() = (on, Some(Instant::now()));
-}
-
-/// The platform tells where the window is and whether it's maximized (Rune's
-/// `WindowHandle::placement`; on Wayland it says nothing, since it asks for the position first).
-static PLACEMENT_KNOWN: AtomicBool = AtomicBool::new(false);
-
-/// The title bar's Maximize/Restore was pressed. Where the platform reports the state, the
-/// next placement read settles the label; on Wayland, where it doesn't, the press is all there
-/// is to go by, so it flips what the label shows (a maximize the compositor does by itself,
-/// a keyboard shortcut or a double click on the bar, isn't seen there).
-fn toggled_maximized() {
-    if !PLACEMENT_KNOWN.load(Ordering::Relaxed) {
-        let mut g = GEOMETRY.lock().unwrap();
-        g.maximized = !g.maximized;
-    } else {
-        PLACED_AT.set(None);
-    }
+    SEEN_FULL_SCREEN.store(on && WINDOW_FULL_SCREEN.load(Ordering::Relaxed), Ordering::Relaxed);
+    tx.set_full_screen(on);
 }
 
 /// Saves the main window's geometry to the store and writes it now (on close and quit).
@@ -425,6 +414,7 @@ pub fn raise() {
 /// The main window's close (its button, Ctrl+W, the compositor): to the tray when that's on,
 /// else the app quits (Tauri's CloseRequested handler).
 pub fn on_close(_: &mut App, tx: &mut Tx) {
+    sync_maximized(tx.window_maximized());
     note_placement();
     save_geometry(true);
     if !minimize_to_tray() {
@@ -433,7 +423,8 @@ pub fn on_close(_: &mut App, tx: &mut Tx) {
 }
 
 /// Every quit inside the loop (Quit, the last window): the geometry is written first.
-pub fn on_quit(_: &mut App, _: &mut Tx) {
+pub fn on_quit(_: &mut App, tx: &mut Tx) {
+    sync_maximized(tx.window_maximized());
     note_placement();
     save_geometry(true);
 }
@@ -675,10 +666,7 @@ pub fn title_bar() -> Option<El> {
         .items_center()
         .opacity(if FOCUSED.get() { 1.0 } else { 0.6 })
         .child(bar_button("win-min", "Minimize", G::Minus, 14.0, false).on_press(|_: &mut App, tx: &mut Tx| tx.minimize()))
-        .child(bar_button("win-max", if max { "Restore" } else { "Maximize" }, G::Square, 12.0, false).on_press(|_: &mut App, tx: &mut Tx| {
-            toggled_maximized();
-            tx.toggle_maximized()
-        }))
+        .child(bar_button("win-max", if max { "Restore" } else { "Maximize" }, G::Square, 12.0, false).on_press(|_: &mut App, tx: &mut Tx| tx.toggle_maximized()))
         .child(bar_button("win-close", "Close", G::Close, 14.0, true).on_press(|_: &mut App, tx: &mut Tx| tx.close_window()));
     Some(
         row()
@@ -697,93 +685,59 @@ pub fn title_bar() -> Option<El> {
 
 // ------------------------------------------------------------------ resize edges
 
-thread_local! {
-    /// The window's size when an edge's drag started.
-    static GRAB: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
-    /// When an edge's drag last resized the window (the size it lands at is noted after).
-    static EDGE_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+const fn resize_cursor(edge: ResizeEdge) -> Cursor {
+    match edge {
+        ResizeEdge::North | ResizeEdge::South => Cursor::ResizeNs,
+        ResizeEdge::East | ResizeEdge::West => Cursor::ResizeEw,
+        ResizeEdge::NorthWest | ResizeEdge::SouthEast => Cursor::ResizeNwse,
+        ResizeEdge::NorthEast | ResizeEdge::SouthWest => Cursor::ResizeNesw,
+    }
 }
 
-/// A frameless window's edges to resize it by (React ResizeEdges), since there's no native frame
-/// to drag: the right and bottom edges and the bottom-right corner. The top and left edges
-/// (and their corners) need the compositor to resize from that side (winit's
-/// `drag_resize_window`, xdg_toplevel.resize on Wayland), which Rune doesn't expose: an app
-/// can only set its size, which grows the window right and down. None with the native frame,
-/// and none while the window is maximized, as React drops them. `size` is the window's
-/// content size in view points.
-pub fn resize_edges(size: (f32, f32)) -> Vec<El> {
-    if NATIVE_FRAME.load(Ordering::Relaxed) || maximized() || FULL_SCREEN.load(Ordering::Relaxed) {
+/// A frameless window's 8 interactive resize edges and corners, delegated natively to the
+/// compositor/WM via [`El::window_resize`] (Wayland `xdg_toplevel.resize`, X11
+/// `_NET_WM_MOVERESIZE`, Win32 sizing borders). Corners use L-shaped arms along the window
+/// perimeter so interior controls near corners stay unobstructed. None with the native frame,
+/// and none while the window is maximized or full screen.
+pub fn resize_edges(_size: (f32, f32)) -> Vec<El> {
+    if NATIVE_FRAME.load(Ordering::Relaxed)
+        || maximized()
+        || FULL_SCREEN.load(Ordering::Relaxed)
+        || WINDOW_FULL_SCREEN.load(Ordering::Relaxed)
+    {
         return Vec::new();
     }
-    let drag = move |dx: bool, dy: bool| {
-        move |_: &mut App, d: &mut Drag, tx: &mut Tx| {
-            if matches!(d.phase, Phase::Up) {
-                GRAB.set(None);
-                return;
-            }
-            let z = zoom();
-            let (w, h) = GRAB.get().unwrap_or((size.0 * z, size.1 * z));
-            GRAB.set(Some((w, h)));
-            EDGE_AT.set(Some(Instant::now()));
-            tx.instant();
-            tx.resize_window_instant((if dx { w + d.dx * z } else { w }, if dy { h + d.dy * z } else { h }));
+    let z = zoom();
+    let (e, c) = (4.0 / z, 16.0 / z);
+    let band = |key: &'static str, edge: ResizeEdge, [l, t, r, b]: [Option<f32>; 4], w: Option<f32>, h: Option<f32>| {
+        let mut strip = el().key(key).pin(l, t, r, b).window_resize(edge).cursor(resize_cursor(edge)).a11y_hidden();
+        if let Some(w) = w {
+            strip = strip.w(w);
         }
-    };
-    vec![
-        el().key("edge-right").pin(Some(0.0), None, Some(0.0), Some(16.0)).w(2.0).cursor(rune::Cursor::ResizeColumn).a11y_hidden().on_drag(drag(true, false)),
-        el().key("edge-bottom").pin(None, Some(0.0), Some(16.0), Some(0.0)).h(4.0).cursor(rune::Cursor::ResizeRow).a11y_hidden().on_drag(drag(false, true)),
-        el().key("edge-corner").pin(None, None, Some(0.0), Some(0.0)).size(16.0, 4.0).cursor(diagonal_cursor()).a11y_hidden().on_drag(drag(true, true)),
-    ]
-}
-
-/// The bottom-right corner's pointer: a diagonal double arrow (CSS `nwse-resize`), which
-/// Rune's cursor set lacks, drawn once as a 2x PNG (black with a white outline, as the system
-/// arrows are).
-fn diagonal_cursor() -> rune::Cursor {
-    static PNG: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-    match PNG.get_or_init(|| nwse_png().map(|b| &*Box::leak(b.into_boxed_slice()))) {
-        Some(bytes) => rune::Cursor::Image(rune::CursorImage::png(bytes, [12.0, 12.0])),
-        None => rune::Cursor::Move,
-    }
-}
-
-/// A 48 px (24 pt at 2x) diagonal double arrow, top-left to bottom-right, as PNG bytes.
-pub fn nwse_png() -> Option<Vec<u8>> {
-    const N: i32 = 48;
-    // inside a triangle (a, b, c), by the signs of the edge functions
-    let tri = |p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
-        let e = |u: (f32, f32), v: (f32, f32)| (v.0 - u.0) * (p.1 - u.1) - (v.1 - u.1) * (p.0 - u.0);
-        let (d1, d2, d3) = (e(a, b), e(b, c), e(c, a));
-        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-    };
-    let shape = |x: f32, y: f32| {
-        // the shaft: within 1.6 px of the diagonal between the heads
-        let along = (x + y) / 2.0;
-        let off = (x - y).abs() / std::f32::consts::SQRT_2;
-        let shaft = (14.0..=34.0).contains(&along) && off <= 1.6;
-        shaft || tri((x, y), (8.0, 8.0), (8.0, 21.0), (21.0, 8.0)) || tri((x, y), (40.0, 40.0), (40.0, 27.0), (27.0, 40.0))
-    };
-    let mut img = image::RgbaImage::new(N as u32, N as u32);
-    for y in 0..N {
-        for x in 0..N {
-            let c = (x as f32 + 0.5, y as f32 + 0.5);
-            let px = if shape(c.0, c.1) {
-                [0, 0, 0, 255]
-            } else if (-2..=2).any(|dy| (-2..=2).any(|dx| dx * dx + dy * dy <= 5 && shape(c.0 + dx as f32, c.1 + dy as f32))) {
-                [255, 255, 255, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            img.put_pixel(x as u32, y as u32, image::Rgba(px));
+        if let Some(h) = h {
+            strip = strip.h(h);
         }
-    }
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+        strip
+    };
+    let corner = |kx: &'static str, ky: &'static str, edge: ResizeEdge, at: [Option<f32>; 4]| {
+        [band(kx, edge, at, Some(c), Some(e)), band(ky, edge, at, Some(e), Some(c))]
+    };
+    let mut parts = Vec::with_capacity(12);
+    parts.push(band("edge-n", ResizeEdge::North, [Some(c), Some(0.0), Some(c), None], None, Some(e)));
+    parts.push(band("edge-s", ResizeEdge::South, [Some(c), None, Some(c), Some(0.0)], None, Some(e)));
+    parts.push(band("edge-w", ResizeEdge::West, [Some(0.0), Some(c), None, Some(c)], Some(e), None));
+    parts.push(band("edge-e", ResizeEdge::East, [None, Some(c), Some(0.0), Some(c)], Some(e), None));
+    parts.extend(corner("edge-nw-x", "edge-nw-y", ResizeEdge::NorthWest, [Some(0.0), Some(0.0), None, None]));
+    parts.extend(corner("edge-ne-x", "edge-ne-y", ResizeEdge::NorthEast, [None, Some(0.0), Some(0.0), None]));
+    parts.extend(corner("edge-sw-x", "edge-sw-y", ResizeEdge::SouthWest, [Some(0.0), None, None, Some(0.0)]));
+    parts.extend(corner("edge-se-x", "edge-se-y", ResizeEdge::SouthEast, [None, None, Some(0.0), Some(0.0)]));
+    parts
 }
 
-/// What the main window's view does for the shell each run: applies the zoom and notes the size.
+/// What the main window's view does for the shell each run: records compositor-confirmed
+/// maximized/full-screen state, applies the zoom, and notes the size.
 pub fn view(cx: &mut Cx<App>) -> (f32, f32) {
+    sync_window_state(cx.is_maximized(), cx.is_full_screen());
     let z = zoom();
     cx.zoom(z);
     let size = cx.layout_with(FRAME_KEY, |r| (r[2], r[3])).unwrap_or_else(|| {
@@ -843,20 +797,12 @@ mod exit_tests {
 #[cfg(test)]
 mod size_tests {
     #[test]
-    fn the_restore_size_survives_a_wrong_maximized_flag() {
+    fn restore_size_is_kept_only_when_restored_and_not_full_screen() {
         use super::keeps_size;
-        // X11: the platform's flag decides
-        assert!(keeps_size(true, false, false, true, false));
-        assert!(!keeps_size(true, true, false, true, false));
-        // full screen never
-        assert!(!keeps_size(true, false, true, true, true));
-        assert!(!keeps_size(false, false, true, false, true));
-        // Wayland: a compositor maximize with the flag still "restored" isn't kept
-        assert!(!keeps_size(false, false, false, true, false));
-        // the edges' sizes are, even with the flag wrongly "maximized"
-        assert!(keeps_size(false, true, false, true, true));
-        // and the first one
-        assert!(keeps_size(false, false, false, false, false));
+        assert!(keeps_size(false, false));
+        assert!(!keeps_size(true, false));
+        assert!(!keeps_size(false, true));
+        assert!(!keeps_size(true, true));
     }
 }
 
@@ -864,15 +810,93 @@ mod size_tests {
 mod tests {
     use super::*;
 
+    static STATE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn the_corner_cursor_is_a_diagonal_arrow() {
-        let png = nwse_png().unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!(img.dimensions(), (48, 48));
-        // dark on the diagonal, clear off it
-        assert_eq!(img.get_pixel(24, 24).0, [0, 0, 0, 255]);
-        assert_eq!(img.get_pixel(40, 8).0[3], 0);
-        assert_eq!(img.get_pixel(8, 40).0[3], 0);
+    fn resize_edges_map_to_native_cursors() {
+        assert_eq!(resize_cursor(ResizeEdge::North), Cursor::ResizeNs);
+        assert_eq!(resize_cursor(ResizeEdge::South), Cursor::ResizeNs);
+        assert_eq!(resize_cursor(ResizeEdge::East), Cursor::ResizeEw);
+        assert_eq!(resize_cursor(ResizeEdge::West), Cursor::ResizeEw);
+        assert_eq!(resize_cursor(ResizeEdge::NorthWest), Cursor::ResizeNwse);
+        assert_eq!(resize_cursor(ResizeEdge::SouthEast), Cursor::ResizeNwse);
+        assert_eq!(resize_cursor(ResizeEdge::NorthEast), Cursor::ResizeNesw);
+        assert_eq!(resize_cursor(ResizeEdge::SouthWest), Cursor::ResizeNesw);
+    }
+
+    #[test]
+    fn frameless_resize_edges_cover_all_eight_directions_and_hide_when_maximized() {
+        use rune::{Env, Runtime};
+        let _guard = STATE_LOCK.lock().unwrap();
+        NATIVE_FRAME.store(false, Ordering::Relaxed);
+        FULL_SCREEN.store(false, Ordering::Relaxed);
+        sync_window_state(false, false);
+
+        fn view(_: &(), cx: &mut Cx<()>) -> El {
+            sync_window_state(cx.is_maximized(), cx.is_full_screen());
+            col().w_full().h_full().children(resize_edges((400.0, 300.0)))
+        }
+        let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let cases = [
+            ((200.0, 2.0), ResizeEdge::North, Cursor::ResizeNs),
+            ((200.0, 298.0), ResizeEdge::South, Cursor::ResizeNs),
+            ((2.0, 150.0), ResizeEdge::West, Cursor::ResizeEw),
+            ((398.0, 150.0), ResizeEdge::East, Cursor::ResizeEw),
+            ((2.0, 2.0), ResizeEdge::NorthWest, Cursor::ResizeNwse),
+            ((10.0, 2.0), ResizeEdge::NorthWest, Cursor::ResizeNwse),
+            ((390.0, 2.0), ResizeEdge::NorthEast, Cursor::ResizeNesw),
+            ((2.0, 290.0), ResizeEdge::SouthWest, Cursor::ResizeNesw),
+            ((398.0, 298.0), ResizeEdge::SouthEast, Cursor::ResizeNwse),
+        ];
+        for ((x, y), edge, cursor) in cases {
+            rt.pointer_move(x, y);
+            assert_eq!(rt.cursor(), cursor, "cursor at ({x}, {y})");
+            rt.pointer_down(x, y);
+            assert_eq!(rt.take_resize_action(), Some(edge), "edge at ({x}, {y})");
+            rt.pointer_up(x, y);
+        }
+        // Interior center is untouched by resize edges.
+        rt.pointer_move(200.0, 150.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+        rt.pointer_down(200.0, 150.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 150.0);
+
+        // Maximized windows drop resize edges.
+        rt.set_maximized(true);
+        rt.frame(0.016);
+        assert!(maximized());
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 2.0);
+
+        // Reset shared test state.
+        rt.set_maximized(false);
+        rt.frame(0.032);
+        sync_window_state(false, false);
+    }
+
+    #[test]
+    fn full_screen_left_waits_for_confirmation_then_detects_wm_exit() {
+        let _guard = STATE_LOCK.lock().unwrap();
+        let mut tx = Tx::default();
+        sync_window_state(false, false);
+        put_full_screen(&mut tx, true);
+        // Compositor has not confirmed full screen yet: must not report left.
+        assert!(!full_screen_left());
+        // Compositor confirms full screen.
+        sync_window_state(false, true);
+        assert!(window_full_screen());
+        assert!(!full_screen_left());
+        // Compositor exits full screen externally (e.g. WM shortcut).
+        sync_window_state(false, false);
+        assert!(!window_full_screen());
+        assert!(full_screen_left());
+        // Explicit exit clears tracking.
+        put_full_screen(&mut tx, false);
+        assert!(!full_screen_left());
     }
 
     #[test]

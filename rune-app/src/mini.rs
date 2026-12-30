@@ -14,11 +14,12 @@ use crate::glyph::{G, glyph};
 use crate::interact::{self, Fav, Say};
 use crate::ui::{t, tnum, white};
 use crate::{art, theme, ui};
-use rune::{Align, AppSpec, Color, Curve, Cx, Drag, Easing, El, Key, KeyEvent, Phase, Tx, col, el, oklch, row, text};
-use std::cell::Cell;
+use rune::{Align, AppSpec, Color, Cursor, Curve, Cx, Drag, Easing, El, Key, KeyEvent, ResizeEdge, ResizeEdges, Tx, WakeKey, col, el, oklch, row, text};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+const TICK_WAKE: WakeKey = WakeKey::new(1);
 
 static WINDOW: OnceLock<rune::WindowHandle> = OnceLock::new();
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -113,8 +114,8 @@ pub fn attach<S: 'static>(app: &mut rune::App<S>) {
         min_size: Some(MIN),
         ..AppSpec::new("SONE Miniplayer", SIZE, Mini::new, view)
     };
-    // Borderless: no compositor edges to resize by on Wayland, so the card has its own grip.
-    let mut options = rune::WindowOptions::default();
+    // Borderless: the card draws its own 8-edge `.window_resize()` bands.
+    let mut options = rune::WindowOptions::default().resize_edges(ResizeEdges::Never);
     options.borderless = true;
     options.always_on_top = true;
     options.resizable = true;
@@ -131,9 +132,13 @@ pub fn attach<S: 'static>(app: &mut rune::App<S>) {
     })
     // Minimised, hidden or covered whole, and back: showing it draws a frame, whose poll
     // restarts the tick.
-    .on_visibility(|_, shown, _| {
+    .on_visibility(|_, shown, tx| {
         log::info!("[rune] miniplayer {}", if shown { "on screen" } else { "off screen" });
-        set_shown(shown && mini_open());
+        let visible = shown && mini_open();
+        set_shown(visible);
+        if !visible {
+            tx.cancel_wake(TICK_WAKE);
+        }
     });
     let (_, window) = app.window(rune::WindowSpec::from_app("mini", mini).options(options));
     let _ = WINDOW.set(window);
@@ -141,13 +146,6 @@ pub fn attach<S: 'static>(app: &mut rune::App<S>) {
 
 pub struct Mini {
     seen: (u64, u64, u64),
-    /// When the 150 ms tick's next wake is due (Rune's clock).
-    tick_at: f64,
-    /// The window's size as last laid out. The view writes it; the resize grip reads it when
-    /// a drag starts.
-    size: Cell<(f32, f32)>,
-    /// The size the window had when the resize grip's drag started.
-    grab: Option<(f32, f32)>,
     /// When the seek bar was last dragged, so the changes it causes land at once.
     seek_drag: Option<Instant>,
     /// Tab moved focus here and the pointer hasn't come back since: the chrome and the cover's
@@ -161,26 +159,26 @@ pub struct Mini {
 
 impl Mini {
     fn new() -> Mini {
-        Mini { seen: (0, 0, 0), tick_at: 0.0, size: Cell::new(SIZE), grab: None, seek_drag: None, keyboard: false, vol_open: false, error: None }
+        Mini { seen: (0, 0, 0), seek_drag: None, keyboard: false, vol_open: false, error: None }
     }
 }
 
 /// How long the card shows a playback error (React MiniPlayer's ErrorOverlay).
 const ERROR_FOR: Duration = Duration::from_secs(4);
 
-fn poll(s: &mut Mini, t: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut Mini, _: f64, tx: &mut Tx) -> bool {
     if CHECK_PLACE.load(Ordering::Relaxed) {
         keep_on_screen();
     }
     let (state, ticks) = controller::versions();
     // (favourites too: a heart toggled in the main window shows here)
     let v = (state, ticks, interact::version());
-    // One 150 ms tick, asked for again only by the poll it wakes (a fresh wake_after from every
-    // poll starts another endless chain each time, as in main::poll), and only while the window
-    // is on screen: hidden, it still polls on its timer.
-    if t >= s.tick_at && SHOWN.load(Ordering::Relaxed) {
-        s.tick_at = t + 0.15;
-        tx.wake_after(Duration::from_millis(150));
+    // One keyed 150 ms tick while on screen: `wake_after_key` replaces any pending deadline for
+    // `TICK_WAKE` without accumulating stale timers, and cancels cleanly off screen.
+    if SHOWN.load(Ordering::Relaxed) {
+        tx.wake_after_key(TICK_WAKE, Duration::from_millis(150));
+    } else {
+        tx.cancel_wake(TICK_WAKE);
     }
     // A playback error shows for four seconds; the tick notices when it's due to go.
     let error = controller::last_error().filter(|(_, at)| at.elapsed() < ERROR_FOR).map(|(e, _)| e);
@@ -239,7 +237,6 @@ fn view(s: &Mini, cx: &mut Cx<Mini>) -> El {
     theme::set_ambient(hue);
     theme::set_blur_allowed(cx.blur_allowed() && !cx.system_reduced_transparency());
     let (w, h) = cx.layout_with("mini-root", |r| (r[2].round(), r[3].round())).unwrap_or(SIZE);
-    s.size.set((w, h));
     crate::shell::note_mini_size((w, h));
     let tier = Tier::of(h);
     let body = if v.current.is_none() && v.video.is_none() {
@@ -291,7 +288,7 @@ fn view(s: &Mini, cx: &mut Cx<Mini>) -> El {
     if s.vol_open && speaker {
         root = root.child(volume_slider(&v, tier == Tier::Full));
     }
-    root.child(resize_grip().group_opacity(rest, 1.0))
+    root.children(resize_edges(rest))
 }
 
 /// Near-black tinted with the cover's most vivid colour at low chroma, or the track's hue
@@ -733,26 +730,52 @@ fn grip() -> El {
     col().py(4.0).px(8.0).gap(2.0).radius(8.0).fill(theme::black(0.35)).cursor(rune::Cursor::Grab).a11y_hidden().child(dots()).child(dots())
 }
 
-/// The bottom-right corner resizes the window: a borderless window has no frame to drag.
-fn resize_grip() -> El {
+/// All 8 interactive resize edges and corners for the borderless miniplayer, delegated natively
+/// to the compositor/WM via [`El::window_resize`]. The bottom-right corner keeps the card's
+/// three-dot visual grip.
+fn resize_edges(rest: f32) -> Vec<El> {
+    let (e, c) = (4.0, 14.0);
+    let cursor = |edge: ResizeEdge| match edge {
+        ResizeEdge::North | ResizeEdge::South => Cursor::ResizeNs,
+        ResizeEdge::East | ResizeEdge::West => Cursor::ResizeEw,
+        ResizeEdge::NorthWest | ResizeEdge::SouthEast => Cursor::ResizeNwse,
+        ResizeEdge::NorthEast | ResizeEdge::SouthWest => Cursor::ResizeNesw,
+    };
+    let band = |key: &'static str, edge: ResizeEdge, [l, t, r, b]: [Option<f32>; 4], w: Option<f32>, h: Option<f32>| {
+        let mut strip = el().key(key).pin(l, t, r, b).window_resize(edge).cursor(cursor(edge)).a11y_hidden();
+        if let Some(w) = w {
+            strip = strip.w(w);
+        }
+        if let Some(h) = h {
+            strip = strip.h(h);
+        }
+        strip
+    };
+    let corner = |kx: &'static str, ky: &'static str, edge: ResizeEdge, at: [Option<f32>; 4]| {
+        [band(kx, edge, at, Some(c), Some(e)), band(ky, edge, at, Some(e), Some(c))]
+    };
     let dot = |x: f32, y: f32| el().absolute(x, y).size(2.0, 2.0).radius(1.0).fill(white(0.55));
-    el().key("mini-resize")
+    let se_grip = el()
+        .key("mini-resize")
         .pin(None, None, Some(0.0), Some(0.0))
-        .size(14.0, 14.0)
+        .size(c, c)
+        .window_resize(ResizeEdge::SouthEast)
+        .cursor(Cursor::ResizeNwse)
         .a11y_hidden()
+        .group_opacity(rest, 1.0)
         .child(dot(9.0, 9.0))
         .child(dot(5.0, 9.0))
-        .child(dot(9.0, 5.0))
-        .on_drag(|s: &mut Mini, d: &mut Drag, tx: &mut Tx| {
-            if matches!(d.phase, Phase::Up) {
-                s.grab = None;
-                return;
-            }
-            // The top-left corner stays put, so the pointer's travel is the size's change.
-            let (w, h) = *s.grab.get_or_insert(s.size.get());
-            tx.instant();
-            tx.resize_window_instant(((w + d.dx).clamp(MIN.0, MAX.0), (h + d.dy).clamp(MIN.1, MAX.1)));
-        })
+        .child(dot(9.0, 5.0));
+    let mut parts = Vec::with_capacity(11);
+    parts.push(band("mini-edge-n", ResizeEdge::North, [Some(c), Some(0.0), Some(c), None], None, Some(e)));
+    parts.push(band("mini-edge-s", ResizeEdge::South, [Some(c), None, Some(c), Some(0.0)], None, Some(e)));
+    parts.push(band("mini-edge-w", ResizeEdge::West, [Some(0.0), Some(c), None, Some(c)], Some(e), None));
+    parts.push(band("mini-edge-e", ResizeEdge::East, [None, Some(c), Some(0.0), Some(c)], Some(e), None));
+    parts.extend(corner("mini-edge-nw-x", "mini-edge-nw-y", ResizeEdge::NorthWest, [Some(0.0), Some(0.0), None, None]));
+    parts.extend(corner("mini-edge-ne-x", "mini-edge-ne-y", ResizeEdge::NorthEast, [None, Some(0.0), Some(0.0), None]));
+    parts.extend(corner("mini-edge-sw-x", "mini-edge-sw-y", ResizeEdge::SouthWest, [Some(0.0), None, None, Some(0.0)]));
+    parts.push(se_grip);
+    parts
 }
 
 #[cfg(test)]
@@ -771,5 +794,35 @@ mod place_tests {
         assert_eq!(back_on_screen((-340, 100), (372, 196), screen), Some((1508, 784)));
         // a second screen left of the first
         assert_eq!(back_on_screen((-1500, 200), (372, 196), ((-1920, 0), (1920, 1080))), None);
+    }
+
+    #[test]
+    fn miniplayer_resize_edges_cover_all_eight_directions() {
+        use super::{Cursor, Cx, El, ResizeEdge, col, resize_edges};
+        use rune::{Env, Runtime};
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            col().w_full().h_full().children(resize_edges(1.0))
+        }
+        let mut rt = Runtime::new((), view, (372.0, 196.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let cases = [
+            ((186.0, 2.0), ResizeEdge::North, Cursor::ResizeNs),
+            ((186.0, 194.0), ResizeEdge::South, Cursor::ResizeNs),
+            ((2.0, 98.0), ResizeEdge::West, Cursor::ResizeEw),
+            ((370.0, 98.0), ResizeEdge::East, Cursor::ResizeEw),
+            ((2.0, 2.0), ResizeEdge::NorthWest, Cursor::ResizeNwse),
+            ((370.0, 2.0), ResizeEdge::NorthEast, Cursor::ResizeNesw),
+            ((2.0, 194.0), ResizeEdge::SouthWest, Cursor::ResizeNesw),
+            ((366.0, 190.0), ResizeEdge::SouthEast, Cursor::ResizeNwse),
+        ];
+        for ((x, y), edge, cursor) in cases {
+            rt.pointer_move(x, y);
+            assert_eq!(rt.cursor(), cursor, "mini cursor at ({x}, {y})");
+            rt.pointer_down(x, y);
+            assert_eq!(rt.take_resize_action(), Some(edge), "mini edge at ({x}, {y})");
+            rt.pointer_up(x, y);
+        }
     }
 }

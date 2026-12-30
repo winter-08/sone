@@ -14,10 +14,12 @@ use crate::interact::{self, Fav, Kind, Say};
 use crate::ui::{t, white};
 use crate::views::Dialog;
 use crate::{App, shell, theme};
-use rune::{El, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, Mods, PhysicalKeyCode, Shortcut, ShortcutError, Tx, col, el, row, text};
+use rune_kit::{ShortcutRecorder, ShortcutRecorderState, shortcut_error_message};
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -179,6 +181,7 @@ pub fn from_json(stored: &Value) -> Bindings {
 }
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
+static BINDINGS_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// The bindings in force: what's saved, else the defaults.
 pub fn bindings() -> Bindings {
@@ -198,6 +201,7 @@ pub fn bindings() -> Bindings {
 fn set_bindings(b: Bindings) {
     shell::store_set(STORAGE_KEY, to_json(&b));
     *BINDINGS.lock().unwrap() = Some(b);
+    BINDINGS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Bind `id` to `combo`, taking it from any other action that held it (the dialog's capture).
@@ -211,6 +215,82 @@ pub fn rebind(mut b: Bindings, id: Action, combo: Combo) -> Bindings {
         b[i] = Some(combo);
     }
     b
+}
+
+/// Clear `id`'s binding (`null` in `sone.shortcuts.v2`).
+pub fn unbind(mut b: Bindings, id: Action) -> Bindings {
+    if let Some(i) = REGISTRY.iter().position(|a| a.id == id) {
+        b[i] = None;
+    }
+    b
+}
+
+// ------------------------------------------------------------------ Combo <-> rune::Shortcut
+
+/// Maps a W3C `KeyboardEvent.code` / `PhysicalKeyCode` `Debug` name to a `PhysicalKeyCode`
+/// accepted by [`rune::Shortcut`].
+pub fn physical_key_from_code(code: &str) -> Option<PhysicalKeyCode> {
+    use PhysicalKeyCode::*;
+    Some(match code {
+        "KeyA" => KeyA, "KeyB" => KeyB, "KeyC" => KeyC, "KeyD" => KeyD, "KeyE" => KeyE,
+        "KeyF" => KeyF, "KeyG" => KeyG, "KeyH" => KeyH, "KeyI" => KeyI, "KeyJ" => KeyJ,
+        "KeyK" => KeyK, "KeyL" => KeyL, "KeyM" => KeyM, "KeyN" => KeyN, "KeyO" => KeyO,
+        "KeyP" => KeyP, "KeyQ" => KeyQ, "KeyR" => KeyR, "KeyS" => KeyS, "KeyT" => KeyT,
+        "KeyU" => KeyU, "KeyV" => KeyV, "KeyW" => KeyW, "KeyX" => KeyX, "KeyY" => KeyY,
+        "KeyZ" => KeyZ,
+        "Digit0" => Digit0, "Digit1" => Digit1, "Digit2" => Digit2, "Digit3" => Digit3, "Digit4" => Digit4,
+        "Digit5" => Digit5, "Digit6" => Digit6, "Digit7" => Digit7, "Digit8" => Digit8, "Digit9" => Digit9,
+        "F1" => F1, "F2" => F2, "F3" => F3, "F4" => F4, "F5" => F5, "F6" => F6,
+        "F7" => F7, "F8" => F8, "F9" => F9, "F10" => F10, "F11" => F11, "F12" => F12,
+        "F13" => F13, "F14" => F14, "F15" => F15, "F16" => F16, "F17" => F17, "F18" => F18,
+        "F19" => F19, "F20" => F20, "F21" => F21, "F22" => F22, "F23" => F23, "F24" => F24,
+        "Escape" => Escape, "Enter" => Enter, "Space" => Space, "Tab" => Tab,
+        "Backspace" => Backspace, "Delete" => Delete, "Insert" => Insert,
+        "Home" => Home, "End" => End, "PageUp" => PageUp, "PageDown" => PageDown,
+        "ArrowLeft" => ArrowLeft, "ArrowRight" => ArrowRight, "ArrowUp" => ArrowUp, "ArrowDown" => ArrowDown,
+        "PrintScreen" => PrintScreen,
+        "Minus" => Minus, "Equal" => Equal, "Comma" => Comma, "Period" => Period,
+        "Slash" => Slash, "Semicolon" => Semicolon, "Quote" => Quote,
+        "BracketLeft" => BracketLeft, "BracketRight" => BracketRight,
+        "Backslash" => Backslash, "Backquote" => Backquote,
+        _ => return None,
+    })
+}
+
+/// Converts a SONE [`Combo`] (from `sone.shortcuts.v2`) into a [`rune::Shortcut`] for
+/// [`rune_kit::ShortcutRecorder`]. Returns `None` for legacy key codes outside `Shortcut`'s
+/// supported physical key set.
+pub fn combo_to_shortcut(c: &Combo) -> Option<Shortcut> {
+    let key = physical_key_from_code(&c.code)?;
+    let mods = Mods { ctrl: c.ctrl, alt: c.alt, shift: c.shift, cmd: false, logo: false };
+    Shortcut::from_physical_key(key, mods).ok()
+}
+
+/// Converts a [`rune::Shortcut`] recorded by [`rune_kit::ShortcutRecorder`] back into SONE's
+/// `sone.shortcuts.v2` [`Combo`] format (normalizing `ctrl`/`cmd`/`logo` into `Combo::ctrl`).
+pub fn shortcut_to_combo(s: &Shortcut) -> Combo {
+    let m = s.modifiers();
+    Combo {
+        code: format!("{:?}", s.physical_key()),
+        ctrl: m.ctrl || m.cmd || m.logo,
+        shift: m.shift,
+        alt: m.alt,
+    }
+}
+
+/// Validates and applies a proposed [`ShortcutRecorder`] change against `b`, rejecting reserved
+/// combos with [`ShortcutError::Conflict`].
+fn apply_recorded(b: Bindings, id: Action, proposed: Option<&Shortcut>) -> Result<Bindings, ShortcutError> {
+    match proposed {
+        None => Ok(unbind(b, id)),
+        Some(sc) => {
+            let combo = shortcut_to_combo(sc);
+            if is_reserved(&combo) {
+                return Err(ShortcutError::Conflict);
+            }
+            Ok(rebind(b, id, combo))
+        }
+    }
 }
 
 /// The action `combo` runs, if any. A fixed action wins a collision, as its combo is reserved.
@@ -338,11 +418,20 @@ pub fn format(c: Option<&Combo>) -> String {
 
 // ------------------------------------------------------------------ dispatch
 
-/// The main window's keys: the dialog's capture first, then the bound actions. True when one
-/// took the key. Escape's layers stay main.rs's (they run before this, unless capturing).
+/// The main window's keys: active [`ShortcutRecorder`] capture takes precedence (physical input
+/// routes straight to the focused recorder; logical keys arriving while capturing are swallowed
+/// so app shortcuts never fire behind it), then the bound actions. Escape's layers stay
+/// `main.rs`'s (they run before this, unless capturing).
 pub fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
-    if capture(s, e, tx) {
-        return true;
+    if editing().is_some() {
+        if s.nav.dialog != Some(Dialog::Shortcuts) {
+            stop_editing();
+        } else {
+            if matches!(e.key, Key::Escape) {
+                stop_editing();
+            }
+            return true;
+        }
     }
     let Some(combo) = combo_from(e, tx) else { return false };
     let Some(id) = action_for(&bindings(), &combo) else { return false };
@@ -468,113 +557,175 @@ fn exclusive_on() {
 
 // ------------------------------------------------------------------ the dialog
 
+const RECORDER_SLOTS: usize = REGISTRY.len() + FIXED_KEY_DOCS.len();
+
+/// UI-thread storage for the Shortcuts dialog's [`ShortcutRecorderState`] slots (one per
+/// `REGISTRY` action plus read-only entries for `FIXED_KEY_DOCS`).
+struct RecorderStore {
+    slots: UnsafeCell<[ShortcutRecorderState; RECORDER_SLOTS]>,
+    synced_gen: Cell<u64>,
+}
+
+impl RecorderStore {
+    fn new() -> Self {
+        Self {
+            slots: UnsafeCell::new(std::array::from_fn(|i| {
+                if let Some((code, _)) = i.checked_sub(REGISTRY.len()).and_then(|j| FIXED_KEY_DOCS.get(j)) {
+                    let combo = Combo { code: (*code).into(), ctrl: false, shift: false, alt: false };
+                    ShortcutRecorderState::new(combo_to_shortcut(&combo))
+                } else {
+                    ShortcutRecorderState::default()
+                }
+            })),
+            synced_gen: Cell::new(0),
+        }
+    }
+}
+
 thread_local! {
-    /// The row waiting for its new key, and whether the last key tried was reserved.
-    static EDITING: Cell<Option<Action>> = const { Cell::new(None) };
-    static RESERVED_HINT: Cell<bool> = const { Cell::new(false) };
+    static RECORDERS: RecorderStore = RecorderStore::new();
+}
+
+/// Exclusive mutable access to recorder slot `idx`, gated by `&mut App`.
+///
+/// Only one `App` exists on the UI thread, and Rune never constructs overlapping `&App` /
+/// `&mut App` borrows; tying the returned lifetime to `_app: &mut App` ensures no aliasing
+/// references to `RECORDERS` exist while the borrow is live.
+fn recorder_slot_mut(_app: &mut App, idx: usize) -> &mut ShortcutRecorderState {
+    RECORDERS.with(|store| {
+        // SAFETY: Single-threaded `thread_local!`; exclusive `&'a mut App` guarantees unique
+        // access on the UI thread for the duration of `'a`.
+        unsafe { &mut (*store.slots.get())[idx] }
+    })
+}
+
+/// Syncs idle recorder slots from `b` (never clobbering `skip_idx` so a just-committed
+/// recorder preserves its `Swallowing` key-release state).
+fn sync_recorders_from(b: &Bindings, skip_idx: Option<usize>) {
+    let generation = BINDINGS_GEN.load(Ordering::Relaxed);
+    RECORDERS.with(|store| {
+        // SAFETY: Called only on the UI thread outside any live `recorder_slot_mut` borrow.
+        let slots = unsafe { &mut *store.slots.get() };
+        for (i, (a, combo)) in REGISTRY.iter().zip(b).enumerate() {
+            if skip_idx == Some(i) || slots[i].is_recording() {
+                continue;
+            }
+            let shown = if a.fixed { Some(a.default_combo()) } else { combo.clone() };
+            let target = shown.as_ref().and_then(combo_to_shortcut);
+            if slots[i].shortcut() != target.as_ref() {
+                slots[i] = ShortcutRecorderState::new(target);
+            }
+        }
+        store.synced_gen.set(generation);
+    });
+}
+
+fn ensure_recorders_synced(b: &Bindings) {
+    let generation = BINDINGS_GEN.load(Ordering::Relaxed);
+    let stale = RECORDERS.with(|store| store.synced_gen.get() != generation);
+    if stale {
+        sync_recorders_from(b, None);
+    }
 }
 
 pub fn editing() -> Option<Action> {
-    EDITING.get()
+    RECORDERS.with(|store| {
+        // SAFETY: Called on the UI thread while no `recorder_slot_mut` borrow is active.
+        let slots = unsafe { &*store.slots.get() };
+        REGISTRY.iter().enumerate().find(|(i, _)| slots[*i].is_recording()).map(|(_, a)| a.id)
+    })
 }
 
 pub fn stop_editing() {
-    EDITING.set(None);
-    RESERVED_HINT.set(false);
+    RECORDERS.with(|store| {
+        // SAFETY: Called on the UI thread while no `recorder_slot_mut` borrow is active.
+        let slots = unsafe { &mut *store.slots.get() };
+        for slot in slots.iter_mut() {
+            if slot.is_recording() {
+                slot.cancel();
+            }
+        }
+    });
+    sync_recorders_from(&bindings(), None);
 }
 
-fn start_editing(id: Action) {
-    RESERVED_HINT.set(false);
-    EDITING.set(Some(id));
-}
-
-/// While a row waits for its key, every key goes to it: Escape cancels, a modifier alone keeps
-/// waiting, a reserved combo says so, anything else becomes the binding (taken from whichever
-/// action had it).
-fn capture(s: &mut App, e: &KeyEvent, tx: &Tx) -> bool {
-    let Some(id) = EDITING.get() else { return false };
-    if s.nav.dialog != Some(Dialog::Shortcuts) {
-        stop_editing();
-        return false;
+fn refusal_message(err: &ShortcutError, chord: Option<&Shortcut>) -> String {
+    if matches!(err, ShortcutError::Conflict) {
+        if let Some(sc) = chord {
+            return format!("{} is reserved — pick another.", format(Some(&shortcut_to_combo(sc))));
+        }
+        return "Reserved — pick another.".into();
     }
-    if matches!(e.key, Key::Escape) {
-        stop_editing();
-        return true;
-    }
-    let Some(combo) = combo_from(e, tx) else { return true };
-    if is_reserved(&combo) {
-        RESERVED_HINT.set(true);
-        return true;
-    }
-    set_bindings(rebind(bindings(), id, combo));
-    stop_editing();
-    true
+    shortcut_error_message(err, chord)
 }
 
-/// A key cap: the combo in a small mono box, or the capture prompt on the row being edited.
-fn cap(label: &str, state: Cap) -> El {
-    let (fill, border, ink) = match state {
-        Cap::Idle => (white(0.06), white(0.1), white(0.6)),
-        Cap::Waiting => (theme::accent().alpha(0.12), theme::accent().alpha(0.6), theme::accent()),
-        Cap::Refused => (theme::danger().alpha(0.12), theme::danger().alpha(0.45), theme::danger()),
-    };
-    row().h(26.0).px(10.0).radius(6.0).items_center().fill(fill).border(1.0, border)
-        .child(text(label.to_string()).font(t(12.0, 500.0).mono()).color(ink).a11y_hidden())
-}
-
-#[derive(Clone, Copy)]
-enum Cap {
-    Idle,
-    Waiting,
-    Refused,
-}
-
-/// The Keyboard Shortcuts dialog's body: every action with its current key (double-click a row,
-/// or press Return on it, to give it a new one), the keys that can't be rebound dimmed, and
-/// Restore defaults. Mounted by `views::dialog` for `Dialog::Shortcuts`.
+/// The Keyboard Shortcuts dialog's body: every action with a [`rune_kit::ShortcutRecorder`]
+/// (themed with [`theme::current_kit`]), fixed keys shown disabled, and Restore defaults.
+/// Mounted by `views::dialog` for `Dialog::Shortcuts`.
 pub fn dialog_body() -> El {
     let b = bindings();
-    let mut rows = col().key("sc-rows").role("grid").label("Keyboard shortcuts").w_full().gap(2.0).focus_group();
-    for (a, combo) in REGISTRY.iter().zip(&b) {
+    ensure_recorders_synced(&b);
+    let kit = theme::current_kit();
+    let snapshots: [ShortcutRecorderState; RECORDER_SLOTS] = RECORDERS.with(|store| {
+        // SAFETY: `view` runs on the UI thread while no `recorder_slot_mut` borrow is active.
+        unsafe { (*store.slots.get()).clone() }
+    });
+    let mut rows = col().key("sc-rows").role("grid").label("Keyboard shortcuts").w_full().gap(4.0).focus_group();
+    for (i, a) in REGISTRY.iter().enumerate() {
         let id = a.id;
-        let editing = EDITING.get() == Some(id);
-        let shown = if a.fixed { Some(a.default_combo()) } else { combo.clone() };
-        let (label, state) = match (editing, RESERVED_HINT.get()) {
-            (true, true) => ("Reserved — pick another".to_string(), Cap::Refused),
-            (true, false) => ("Press a key…".to_string(), Cap::Waiting),
-            _ => (format(shown.as_ref()), Cap::Idle),
-        };
-        // A row, not a button (the React rows are plain divs): named with its action and key.
-        let mut r = row().key(format!("sc-{}", a.key)).role("row").label(format!("{}: {}", a.label, label))
-            .w_full().h(36.0).px(8.0).radius(6.0).items_center()
+        let recorder = ShortcutRecorder::new(format!("sc-{}", a.key), &snapshots[i], move |s: &mut App| recorder_slot_mut(s, i))
+            .label(a.label)
+            .width(196.0)
+            .allow_unmodified()
+            .disabled(a.fixed)
+            .error_message(refusal_message)
+            .on_change(move |_: &mut App, proposed: Option<&Shortcut>, _| {
+                let next = apply_recorded(bindings(), id, proposed)?;
+                set_bindings(next.clone());
+                sync_recorders_from(&next, Some(i));
+                Ok(())
+            })
+            .build(&kit);
+        let mut r = row()
+            .key(format!("sc-row-{}", a.key))
+            .role("row")
+            .w_full()
+            .min_h(38.0)
+            .px(8.0)
+            .py(3.0)
+            .gap(12.0)
+            .radius(6.0)
+            .items_center()
             .child(text(a.label).font(t(13.0, 500.0)).color(white(0.75)).grow(1.0).min_w(0.0).truncate().a11y_hidden())
-            .child(cap(&label, state));
+            .child(recorder);
         if a.fixed {
             r = r.opacity(0.6).help("Not rebindable");
-        } else {
-            r = theme::focusable_row(r).hover(white(0.05)).cursor(rune::Cursor::Pointer)
-                .on_double_press(move |_: &mut App| start_editing(id))
-                // Return on a focused row (the keyboard's double-click); keys while it waits go
-                // to the capture before focus navigation or the dialog's Escape.
-                .on_key(move |s: &mut App, e: &KeyEvent, tx: &mut Tx| {
-                    if EDITING.get().is_some() {
-                        return capture(s, e, tx);
-                    }
-                    if matches!(e.key, Key::Enter) && e.mods == rune::Mods::default() {
-                        start_editing(id);
-                        return true;
-                    }
-                    false
-                });
         }
         rows = rows.child(r);
     }
-    for (code, label) in FIXED_KEY_DOCS {
-        let combo = Combo { code: code.into(), ctrl: false, shift: false, alt: false };
-        let shown = format(Some(&combo));
-        rows = rows.child(row().role("row").label(format!("{label}: {shown}")).w_full().h(36.0).px(8.0).items_center().opacity(0.6).help("Not rebindable")
-            .child(text(label).font(t(13.0, 500.0)).color(white(0.75)).grow(1.0).a11y_hidden())
-            .child(cap(&shown, Cap::Idle)));
+    for (j, (_, label)) in FIXED_KEY_DOCS.iter().enumerate() {
+        let slot_idx = REGISTRY.len() + j;
+        let recorder = ShortcutRecorder::new(format!("sc-fixed-{j}"), &snapshots[slot_idx], move |s: &mut App| recorder_slot_mut(s, slot_idx))
+            .label(*label)
+            .width(196.0)
+            .disabled(true)
+            .build(&kit);
+        rows = rows.child(
+            row()
+                .key(format!("sc-fixed-row-{j}"))
+                .role("row")
+                .w_full()
+                .min_h(38.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(12.0)
+                .radius(6.0)
+                .items_center()
+                .opacity(0.6)
+                .help("Not rebindable")
+                .child(text(*label).font(t(13.0, 500.0)).color(white(0.75)).grow(1.0).min_w(0.0).truncate().a11y_hidden())
+                .child(recorder),
+        );
     }
     let restore = crate::ui::pill("sc-restore", "Restore defaults", None, crate::ui::Pill::Secondary).on_press(|_: &mut App| {
         set_bindings(defaults());
@@ -583,7 +734,7 @@ pub fn dialog_body() -> El {
     let foot = row().w_full().pt(10.0).items_center().gap(12.0)
         .child(row().gap(6.0).items_center().grow(1.0).min_w(0.0)
             .child(glyph(G::Keyboard, 14.0, white(0.4)))
-            .child(text("Double-click to edit · Esc to cancel").font(t(11.0, 500.0)).color(white(0.45)).a11y_hidden()))
+            .child(text("Click to record · Esc to cancel · Backspace to clear").font(t(11.0, 500.0)).color(white(0.45)).a11y_hidden()))
         .child(restore);
     col().w_full().gap(8.0).child(rows).child(el().w_full().h(1.0).fill(white(0.08))).child(foot)
 }
@@ -663,5 +814,162 @@ mod tests {
         assert_eq!(code_of(&Key::Text("?".into())).as_deref(), Some("Slash"));
         assert_eq!(code_of(&Key::Right).as_deref(), Some("ArrowRight"));
         assert_eq!(code_of(&Key::Command('=')).as_deref(), Some("Equal"));
+    }
+
+    #[test]
+    fn combo_and_shortcut_round_trip_for_all_registry_defaults() {
+        for a in &REGISTRY {
+            let c = a.default_combo();
+            let sc = combo_to_shortcut(&c).unwrap_or_else(|| panic!("default {} should convert", a.key));
+            assert_eq!(shortcut_to_combo(&sc), c, "round-trip failed for {}", a.key);
+        }
+        // Unmodified keys (Space/L/M) preserve zero modifiers.
+        for code in ["Space", "KeyL", "KeyM"] {
+            let c = combo(code, false, false, false);
+            let sc = combo_to_shortcut(&c).unwrap();
+            assert_eq!(sc.modifiers(), Mods::default());
+            assert_eq!(shortcut_to_combo(&sc), c);
+        }
+    }
+
+    #[test]
+    fn combo_and_shortcut_round_trip_for_punctuation_navigation_and_function_keys() {
+        let cases = [
+            combo("Escape", false, false, false),
+            combo("Enter", true, false, false),
+            combo("Tab", false, true, false),
+            combo("Backspace", true, false, true),
+            combo("Delete", true, true, false),
+            combo("Insert", false, false, true),
+            combo("Home", true, false, false),
+            combo("End", true, false, false),
+            combo("PageUp", false, true, true),
+            combo("PageDown", true, true, true),
+            combo("PrintScreen", false, false, false),
+            combo("F1", false, false, false),
+            combo("F12", true, false, false),
+            combo("F24", true, true, true),
+            combo("BracketLeft", true, false, false),
+            combo("BracketRight", false, false, true),
+            combo("Backslash", true, true, false),
+            combo("Backquote", false, true, false),
+            combo("Semicolon", true, false, false),
+            combo("Quote", false, false, true),
+            combo("Comma", true, false, false),
+            combo("Period", true, false, false),
+        ];
+        for c in cases {
+            let sc = combo_to_shortcut(&c).unwrap_or_else(|| panic!("should convert {c:?}"));
+            assert_eq!(shortcut_to_combo(&sc), c);
+        }
+        // Super/logo normalizes into `Combo.ctrl` (`mod` in sone.shortcuts.v2).
+        let super_k: Shortcut = "super+k".parse().unwrap();
+        assert_eq!(shortcut_to_combo(&super_k), combo("KeyK", true, false, false));
+        // Modifier-only or unsupported codes return None cleanly.
+        assert_eq!(combo_to_shortcut(&combo("ControlLeft", false, false, false)), None);
+        assert_eq!(combo_to_shortcut(&combo("Numpad0", true, false, false)), None);
+        assert_eq!(combo_to_shortcut(&combo("", false, false, false)), None);
+    }
+
+    #[test]
+    fn recorded_proposals_reject_reserved_allow_unmodified_and_support_clear() {
+        let base = defaults();
+        // Reserved chords are rejected with ShortcutError::Conflict.
+        for reserved_accel in ["ctrl+r", "ctrl+shift+r", "escape"] {
+            let sc: Shortcut = reserved_accel.parse().unwrap();
+            assert_eq!(apply_recorded(base.clone(), Action::LikeToggle, Some(&sc)), Err(ShortcutError::Conflict));
+            assert!(refusal_message(&ShortcutError::Conflict, Some(&sc)).contains("reserved"));
+        }
+        // Unmodified keys are accepted and steal cleanly from previous holder.
+        let space: Shortcut = "space".parse().unwrap();
+        let next = apply_recorded(base.clone(), Action::LikeToggle, Some(&space)).unwrap();
+        assert_eq!(action_for(&next, &combo("Space", false, false, false)), Some(Action::LikeToggle));
+        let play = REGISTRY.iter().position(|a| a.id == Action::PlayPause).unwrap();
+        assert_eq!(next[play], None);
+        // Backspace clears a binding to None and persists as JSON null.
+        let cleared = apply_recorded(base, Action::MuteToggle, None).unwrap();
+        let mute = REGISTRY.iter().position(|a| a.id == Action::MuteToggle).unwrap();
+        assert_eq!(cleared[mute], None);
+        let json = to_json(&cleared);
+        assert_eq!(json["muteToggle"], Value::Null);
+        assert_eq!(from_json(&json)[mute], None);
+    }
+
+    #[test]
+    fn shortcut_recorder_widget_handles_unmodified_escape_backspace_and_reserved_rejection() {
+        use rune::{Cx, Env, PhysicalInput, Runtime};
+
+        struct Harness {
+            recorder: ShortcutRecorderState,
+            bindings: Bindings,
+        }
+        fn view(h: &Harness, _: &mut Cx<Harness>) -> El {
+            let kit = theme::current_kit();
+            let rec = ShortcutRecorder::new("sc-like", &h.recorder, |h: &mut Harness| &mut h.recorder)
+                .label("Like / Unlike current track")
+                .width(196.0)
+                .allow_unmodified()
+                .error_message(refusal_message)
+                .on_change(|h: &mut Harness, proposed: Option<&Shortcut>, _| {
+                    h.bindings = apply_recorded(h.bindings.clone(), Action::LikeToggle, proposed)?;
+                    Ok(())
+                })
+                .build(&kit);
+            col().size(300.0, 120.0).child(rec)
+        }
+        let like_idx = REGISTRY.iter().position(|a| a.id == Action::LikeToggle).unwrap();
+        let init = defaults();
+        let init_sc = init[like_idx].as_ref().and_then(combo_to_shortcut);
+        let mut rt = Runtime::new(
+            Harness { recorder: ShortcutRecorderState::new(init_sc), bindings: init },
+            view,
+            (300.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let click_rec = |rt: &mut Runtime<Harness>| {
+            let (x, y) = rt.find("sc-like").expect("recorder element");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        let press = |rt: &mut Runtime<Harness>, key: PhysicalKeyCode, mods: Mods| {
+            rt.physical_input(PhysicalInput::Key { key, mods, pressed: true, repeat: false, text: None, consumed_mods: Default::default() });
+            rt.frame(0.016);
+            rt.physical_input(PhysicalInput::Key { key, mods, pressed: false, repeat: false, text: None, consumed_mods: Default::default() });
+            rt.frame(0.016);
+        };
+
+        // Click -> record unmodified Space -> succeeds and converts to Combo("Space").
+        click_rec(&mut rt);
+        assert!(rt.state.recorder.is_recording());
+        press(&mut rt, PhysicalKeyCode::Space, Mods::default());
+        assert!(!rt.state.recorder.is_recording());
+        assert_eq!(rt.state.bindings[like_idx], Some(combo("Space", false, false, false)));
+
+        // Click -> attempt reserved Ctrl+R -> rejected, stays recording, old binding kept.
+        click_rec(&mut rt);
+        press(&mut rt, PhysicalKeyCode::KeyR, Mods { ctrl: true, ..Mods::default() });
+        assert!(rt.state.recorder.is_recording());
+        assert_eq!(rt.state.recorder.error(), Some(&ShortcutError::Conflict));
+        assert_eq!(rt.state.bindings[like_idx], Some(combo("Space", false, false, false)));
+
+        // Escape cancels recording and keeps Space.
+        press(&mut rt, PhysicalKeyCode::Escape, Mods::default());
+        assert!(!rt.state.recorder.is_recording());
+        assert_eq!(rt.state.recorder.error(), None);
+        assert_eq!(rt.state.bindings[like_idx], Some(combo("Space", false, false, false)));
+
+        // Click -> Backspace clears binding to None.
+        click_rec(&mut rt);
+        press(&mut rt, PhysicalKeyCode::Backspace, Mods::default());
+        assert!(!rt.state.recorder.is_recording());
+        assert_eq!(rt.state.bindings[like_idx], None);
+
+        // Click -> record unmodified KeyL -> restores KeyL.
+        click_rec(&mut rt);
+        press(&mut rt, PhysicalKeyCode::KeyL, Mods::default());
+        assert_eq!(rt.state.bindings[like_idx], Some(combo("KeyL", false, false, false)));
     }
 }
