@@ -8,7 +8,8 @@
 //! drops its cached folder pages on every change) rather than patched optimistically as React's
 //! atoms do; what shows is what the server has.
 
-use rune::{El, Side, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{El, TextEdit, col, el, row, spacer, text, text_input};
+use rune_kit::{Menu, MenuEntry, MenuItem};
 use serde_json::{Value, json};
 use sone_core::host::Manager;
 use sone_core::AppState;
@@ -431,38 +432,53 @@ pub fn refresh_folders() {
 pub fn overlay(s: &App) -> Vec<El> {
     let mut out = vec![];
     if let Some(m) = &s.nav.coll.folder_menu {
-        let layer = el().key("fm-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .modal(false, |s: &mut App| s.nav.coll.folder_menu = None)
-            .on_press(|s: &mut App| s.nav.coll.folder_menu = None).on_secondary_press(|s: &mut App, _, _| s.nav.coll.folder_menu = None);
-        let item = |key: &str, label: &str, g: G, danger: bool, on: Box<dyn Fn(&mut App)>| {
-            let c = if danger { theme::danger() } else { white(0.78) };
-            theme::focusable_row(row().key(key.to_string()).role("button").label(label)).w_full().radius(theme::inset_radius(4.0)).px(16.0).h(40.0).gap(12.0).items_center()
-                .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut App| on(s))
-                .child(glyph(g, 18.0, if danger { c } else { white(0.5) }))
-                .child(text(label.to_string()).font(t(14.0, 500.0)).color(c).a11y_hidden())
-        };
+        let kit = theme::current_kit();
         let (id, name) = (m.id.clone(), m.name.clone());
         let (id2, name2, id3) = (id.clone(), name.clone(), id.clone());
-        let menu = theme::overlay_surface(col().key("fm-menu").role("menu").label("Folder").w(240.0).padding(4.0), theme::Overlay::Menu).focus_group().on_press(|_: &mut App| {})
-            .child(item("fm-rename", "Rename", G::Pencil, false, Box::new(move |s| {
-                s.nav.coll.folder_menu = None;
-                s.nav.coll.folder_dialog = Some(FolderDialog::Rename { id: id.clone(), name: name.clone(), field: { let mut f = TextEdit::new(&name); f.focused = true; f }, saving: false, error: None });
-            })))
-            .child(item("fm-create", "Create playlist", G::List, false, Box::new(move |s| {
-                s.nav.coll.folder_menu = None;
-                open_create(s, Some(id3.clone()));
-            })))
-            .child(el().w_full().h(1.0).my(4.0).fill(white(0.08)))
-            .child(item("fm-delete", "Delete folder", G::Trash, true, Box::new(move |s| {
-                s.nav.coll.folder_menu = None;
-                s.nav.coll.folder_dialog = Some(FolderDialog::Delete { id: id2.clone(), name: name2.clone(), busy: false });
-            })));
-        let layer = match &m.anchor {
-            Anchor::Point(x, y) => layer.child(el().key("fm-point").pin(Some(*x), Some(*y), None, None).size(1.0, 1.0)).child(menu.anchored("fm-point", Side::Bottom, rune::Align::Start, 0.0)),
-            Anchor::Below(k) => layer.child(menu.anchored(k.clone(), Side::Bottom, rune::Align::End, 4.0)),
-        };
-        out.push(layer);
+        let menu = Menu::new("fm")
+            .label("Folder")
+            .min_width(240.0)
+            .on_close(|s: &mut App| s.nav.coll.folder_menu = None)
+            .item(
+                MenuItem::new("Rename")
+                    .key("fm-rename")
+                    .icon(crate::glyph::lucide(G::Pencil))
+                    .on_select(move |s: &mut App| {
+                        s.nav.coll.folder_menu = None;
+                        s.nav.coll.folder_dialog = Some(FolderDialog::Rename {
+                            id: id.clone(),
+                            name: name.clone(),
+                            field: { let mut f = TextEdit::new(&name); f.focused = true; f },
+                            saving: false,
+                            error: None,
+                        });
+                    }),
+            )
+            .item(
+                MenuItem::new("Create playlist")
+                    .key("fm-create")
+                    .icon(crate::glyph::lucide(G::List))
+                    .on_select(move |s: &mut App| {
+                        s.nav.coll.folder_menu = None;
+                        open_create(s, Some(id3.clone()));
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Delete folder")
+                    .key("fm-delete")
+                    .icon(crate::glyph::lucide(G::Trash))
+                    .danger(true)
+                    .on_select(move |s: &mut App| {
+                        s.nav.coll.folder_menu = None;
+                        s.nav.coll.folder_dialog = Some(FolderDialog::Delete {
+                            id: id2.clone(),
+                            name: name2.clone(),
+                            busy: false,
+                        });
+                    }),
+            );
+        interact::mount_menu(menu, &m.anchor, 4.0, &kit, &mut out);
     }
     if let Some(d) = &s.nav.coll.folder_dialog {
         out.push(match d {
@@ -652,92 +668,108 @@ fn all_folders() -> Option<Vec<Value>> {
     Some(f)
 }
 
-/// Move to folder (MoveToFolderMenu): Create new folder, Show all folders (with Find), the
-/// recent folders, and Playlists (the top level). `all`/`query` are the submenu's own state.
-pub fn move_menu(s: &App, uuid: &str, label: &str, all: bool, query: &TextEdit, anchor: &str) -> El {
+/// Move to folder (MoveToFolderMenu) entries for `rune_kit::MenuItem::submenu`: Create new
+/// folder, Show all folders (with Find), the recent folders, and Playlists (the top level).
+pub fn move_submenu_entries(s: &App, uuid: &str, label: &str, all: bool, query: &TextEdit) -> Vec<MenuEntry> {
     data::want(Key::AllFolders);
-    let mut m = theme::overlay_surface(col().key("ctx-sub").role("menu").w(320.0).padding(4.0), theme::Overlay::Menu).focus_group().on_press(|_: &mut App| {})
-        .anchored(anchor.to_string(), Side::Right, rune::Align::Start, 6.0);
+    let mut entries = Vec::new();
     let folders = all_folders();
-    let row_for = |i: usize, f: &Value, detailed: bool| -> El {
+    let entry_for = |i: usize, f: &Value, detailed: bool| -> MenuEntry {
         let (fid, fname) = (folder_id(f), f["name"].as_str().unwrap_or("").to_string());
         let (u, l, n2) = (uuid.to_string(), label.to_string(), fname.clone());
-        let mut r = theme::focusable_row(row().key(format!("mtf-{i}")).role("button").label(fname.as_str())).w_full().radius(theme::inset_radius(4.0)).px(14.0).h(if detailed { 56.0 } else { 38.0 }).gap(10.0).items_center()
-            .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
+        let mut item = MenuItem::new(fname)
+            .key(format!("mtf-{i}"))
+            .on_select(move |s: &mut App| {
                 s.nav.ctx = None;
                 move_to(u.clone(), l.clone(), fid.clone(), n2.clone());
             });
-        r = if detailed {
-            r.child(el().size(40.0, 40.0).radius(6.0).fill(white(0.08)).items_center().justify_center().child(glyph(G::FolderOpen, 20.0, white(0.5))))
-                .child(col().grow(1.0).min_w(0.0).a11y_hidden()
-                    .child(text(fname.clone()).font(t(14.0, 500.0)).color(white(0.85)).truncate())
-                    .child(text(folder_sub(f)).font(t(12.0, 400.0)).color(white(0.5))))
+        if detailed {
+            item = item
+                .description(folder_sub(f))
+                .lead(el().size(32.0, 32.0).radius(6.0).fill(white(0.08)).items_center().justify_center().child(glyph(G::FolderOpen, 16.0, white(0.5))));
         } else {
-            r.child(glyph(G::FolderOpen, 16.0, white(0.6))).child(text(fname).font(t(14.0, 500.0)).color(white(0.85)).truncate().a11y_hidden())
-        };
-        r
+            item = item.icon(crate::glyph::lucide(G::FolderOpen));
+        }
+        MenuEntry::item(item)
     };
-    let set_all = |on: bool| move |s: &mut App| if let Some(interact::Ctx { sub: Some(interact::Sub::MoveToFolder { all, query, .. }), .. }) = &mut s.nav.ctx {
-        *all = on;
-        *query = TextEdit::new("");
+    let set_all = |on: bool| move |s: &mut App| {
+        if let Some(interact::Ctx { sub: Some(interact::Sub::MoveToFolder { all, query, .. }), .. }) = &mut s.nav.ctx {
+            *all = on;
+            *query = TextEdit::new("");
+        }
     };
     if all {
-        m = m.child(row().mx(12.0).my(6.0).h(34.0).px(10.0).gap(8.0).radius(8.0).items_center().fill(white(0.06))
+        entries.push(MenuEntry::Custom(
+            row().mx(8.0).my(4.0).h(34.0).px(10.0).gap(8.0).radius(8.0).items_center().fill(white(0.06))
                 .child(glyph(G::Search, 14.0, white(0.5)))
                 .child(text_input(query, t(13.0, 500.0).lh(18.0)).key("mtf-find").label("Find a folder").single_line().grow(1.0).color(white(0.92)).placeholder("Find a folder", white(0.4))
                     .on_edit(|s: &mut App| match &mut s.nav.ctx {
                         Some(interact::Ctx { sub: Some(interact::Sub::MoveToFolder { query, .. }), .. }) => query,
                         _ => unreachable!("the find field only shows with its submenu"),
-                    })))
-            .child(theme::focusable_row(row().key("mtf-back").role("button").label("← Back")).radius(theme::inset_radius(4.0)).px(14.0).h(32.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                .on_press(set_all(false))
-                .child(text("← Back").font(t(12.0, 500.0)).color(white(0.85)).a11y_hidden()));
+                    })),
+        ));
+        entries.push(MenuEntry::item(
+            MenuItem::new("← Back")
+                .key("mtf-back")
+                .close_on_select(false)
+                .on_select(set_all(false)),
+        ));
         match &folders {
-            None => m = m.busy(true).child(row().px(14.0).h(40.0).items_center().child(glyph(G::Loader, 16.0, white(0.5)))),
+            None => entries.push(MenuEntry::Custom(
+                row().px(12.0).h(36.0).items_center().busy(true).child(glyph(G::Loader, 16.0, white(0.5))),
+            )),
             Some(fs) => {
                 let hits: Vec<&Value> = fs.iter().filter(|f| data::matches(f["name"].as_str().unwrap_or(""), &query.text)).collect();
                 if hits.is_empty() {
-                    m = m.child(ui::empty(if query.text.trim().is_empty() { "No folders yet" } else { "No folders found" }).px(14.0).py(10.0));
+                    entries.push(MenuEntry::Custom(
+                        ui::empty(if query.text.trim().is_empty() { "No folders yet" } else { "No folders found" }).px(12.0).py(8.0),
+                    ));
+                } else {
+                    for (i, f) in hits.into_iter().enumerate() {
+                        entries.push(entry_for(100 + i, f, true));
+                    }
                 }
-                let mut list = col().w_full().max_h(300.0).scroll(rune::ScrollSpec { stick_bottom: false });
-                for (i, f) in hits.into_iter().enumerate() {
-                    list = list.child(row_for(100 + i, f, true));
-                }
-                m = m.child(list);
             }
         }
-        return m;
+        return entries;
     }
     let (u, l) = (uuid.to_string(), label.to_string());
-    m = m.child(theme::focusable_row(row().key("mtf-create").role("button").label("Create new folder")).w_full().radius(theme::inset_radius(4.0)).px(14.0).h(48.0).gap(12.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
+    entries.push(MenuEntry::item(
+        MenuItem::new("Create new folder")
+            .key("mtf-create")
+            .icon(crate::glyph::lucide(G::Plus))
+            .on_select(move |s: &mut App| {
                 s.nav.ctx = None;
                 open_create_folder(s, u.clone(), l.clone());
-            })
-            .child(el().size(32.0, 32.0).radius(16.0).fill(white(0.08)).items_center().justify_center().child(glyph(G::Plus, 18.0, white(0.85))))
-            .child(text("Create new folder").font(t(15.0, 500.0)).color(white(0.92)).a11y_hidden()))
-        .child(theme::focusable_row(row().key("mtf-all").role("button").label("Show all folders")).w_full().radius(theme::inset_radius(4.0)).px(14.0).h(36.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(set_all(true))
-            .child(text("Show all folders").font(t(13.0, 500.0)).color(white(0.55)).a11y_hidden()));
+            }),
+    ));
+    entries.push(MenuEntry::item(
+        MenuItem::new("Show all folders")
+            .key("mtf-all")
+            .close_on_select(false)
+            .on_select(set_all(true)),
+    ));
     if let Some(fs) = &folders {
         let recent: Vec<&Value> = s.nav.coll.ui.recent_folders.iter().filter_map(|id| fs.iter().find(|f| folder_id(f) == *id)).collect();
         if !recent.is_empty() {
-            m = m.child(text("RECENT").font(t(11.0, 700.0).tracking(1.2)).color(white(0.45)).px(14.0).py(6.0));
+            entries.push(MenuEntry::Label("RECENT".into()));
             for (i, f) in recent.into_iter().enumerate() {
-                m = m.child(row_for(i, f, false));
+                entries.push(entry_for(i, f, false));
             }
         }
     }
     let (u, l) = (uuid.to_string(), label.to_string());
-    m.child(el().w_full().h(1.0).my(4.0).fill(white(0.08)))
-        .child(theme::focusable_row(row().key("mtf-root").role("button").label("Playlists")).w_full().radius(theme::inset_radius(4.0)).px(14.0).h(38.0).gap(10.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::item(
+        MenuItem::new("Playlists")
+            .key("mtf-root")
+            .icon(crate::glyph::lucide(G::FolderInput))
+            .on_select(move |s: &mut App| {
                 s.nav.ctx = None;
                 move_to(u.clone(), l.clone(), "root".into(), String::new());
-            })
-            .child(glyph(G::FolderInput, 16.0, white(0.6)))
-            .child(text("Playlists").font(t(14.0, 500.0)).color(white(0.85)).a11y_hidden()))
+            }),
+    ));
+    entries
 }
 
 fn move_to(uuid: String, label: String, folder: String, folder_name: String) {

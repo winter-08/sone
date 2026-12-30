@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use rune::{El, Side, TextEdit, Tracked, col, el, row, text};
+use rune::{El, TextEdit, Tracked, el, row, text};
 use serde::{Deserialize, Serialize};
 
 use crate::App;
@@ -90,7 +90,6 @@ pub struct FolderMenu {
     pub anchor: crate::interact::Anchor,
 }
 
-#[derive(Default)]
 pub struct Coll {
     pub ui: Tracked<Ui>,
     pub edit: Option<Edit>,
@@ -101,7 +100,24 @@ pub struct Coll {
     /// A new playlist to be moved into this folder once created (FolderContextMenu's Create
     /// playlist).
     pub create_in: Option<String>,
+    /// Drag-and-drop / keyboard reorder state for the Play queue list (`queue_ui.rs`).
+    pub queue_sort: Tracked<rune_kit::SortableState>,
     loaded: bool,
+}
+
+impl Default for Coll {
+    fn default() -> Self {
+        Self {
+            ui: Tracked::default(),
+            edit: None,
+            description: None,
+            folder_menu: None,
+            folder_dialog: None,
+            create_in: None,
+            queue_sort: Tracked::new(crate::queue_ui::default_sortable_state()),
+            loaded: false,
+        }
+    }
 }
 
 fn prefs_path() -> Option<std::path::PathBuf> {
@@ -168,26 +184,31 @@ pub fn next_sort(cur: &Sort, order: &str) -> Sort {
     }
 }
 
-/// The sort menu under `anchor` (React SortDropdown's list): each order, the current one in the
-/// accent with its direction arrow.
-pub fn sort_menu(k: Lib, cur: &Sort, anchor: &str, pick: fn(&mut App, Sort)) -> El {
-    let mut m = theme::overlay_surface(col().key("sort-menu").role("menu").label("Sort by").w(180.0).padding(4.0), theme::Overlay::Menu)
-        .focus_group().on_press(|_: &mut App| {})
-        .anchored(anchor.to_string(), Side::Bottom, rune::Align::End, 4.0);
+/// Mounts the sort menu under `anchor` (React SortDropdown's list) using `rune_kit::Menu`:
+/// each order as a radio item, the active one marked with the accent and its direction arrow.
+fn mount_sort_menu(k: Lib, cur: &Sort, anchor: &str, pick: fn(&mut App, Sort), out: &mut Vec<El>) {
+    let kit = theme::current_kit();
+    let mut m = rune_kit::Menu::new("sort")
+        .label("Sort by")
+        .min_width(180.0)
+        .check_color(accent())
+        .on_close(|s: &mut App| s.nav.coll.ui.sort_menu = None);
     for (i, (order, label)) in sort_options(k).iter().enumerate() {
         let on = cur.0 == *order;
         let next = next_sort(cur, order);
         let arrow = if on { if cur.1 == "ASC" { " ↑" } else { " ↓" } } else { "" };
         let name = format!("{label}{arrow}");
-        m = m.child(theme::focusable_row(row().key(format!("sort-{i}")).role("button").label(name.as_str())).w_full().h(32.0).px(12.0).radius(theme::inset_radius(4.0)).items_center()
-            .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
-                s.nav.coll.ui.sort_menu = None;
-                pick(s, next.clone());
-            })
-            .child(text(name.clone()).font(t(12.0, 500.0)).color(if on { accent() } else { white(0.75) }).a11y_hidden()));
+        m = m.item(
+            rune_kit::MenuItem::new(name)
+                .key(format!("sort-{i}"))
+                .radio(on)
+                .on_select(move |s: &mut App| {
+                    s.nav.coll.ui.sort_menu = None;
+                    pick(s, next.clone());
+                }),
+        );
     }
-    m
+    crate::interact::mount_menu(m, &crate::interact::Anchor::Below(anchor.to_string()), 4.0, &kit, out);
 }
 
 /// Play and Shuffle for a collection whose tracks page in (usePlaySource over its pager).
@@ -274,20 +295,17 @@ pub fn sort_header(key: &str, cur: Option<&Sort>, default: Option<&Sort>, date_a
 pub fn overlay(s: &App) -> Vec<El> {
     let mut out = vec![];
     if let Some(m) = s.nav.coll.ui.sort_menu {
-        let layer = el().key("sort-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .modal(false, |s: &mut App| s.nav.coll.ui.sort_menu = None)
-            .on_press(|s: &mut App| s.nav.coll.ui.sort_menu = None).on_secondary_press(|s: &mut App, _, _| s.nav.coll.ui.sort_menu = None);
-        let menu = match m {
+        match m {
             SortMenu::Sidebar => {
                 let k = crate::library::lib_of(*s.nav.lib);
-                sort_menu(k, &lib_sort(&s.nav.coll.ui, k), "lib-sort", |s, sort| crate::library::set_lib_sort(s, sort))
+                mount_sort_menu(k, &lib_sort(&s.nav.coll.ui, k), "lib-sort", crate::library::set_lib_sort, &mut out);
             }
-            SortMenu::ViewAll => match &*s.nav.page {
-                views::Page::Library(k, _) => sort_menu(*k, &crate::library::view_sort(s, *k), "lv-sort", |s, sort| crate::library::set_view_sort(s, sort)),
-                _ => el(),
-            },
-        };
-        out.push(layer.child(menu));
+            SortMenu::ViewAll => {
+                if let views::Page::Library(k, _) = &*s.nav.page {
+                    mount_sort_menu(*k, &crate::library::view_sort(s, *k), "lv-sort", crate::library::set_view_sort, &mut out);
+                }
+            }
+        }
     }
     out.extend(crate::playlist::overlay(s));
     out.extend(crate::library::overlay(s));
@@ -326,6 +344,7 @@ pub fn later(f: impl FnOnce(&mut App) + Send + 'static) {
 /// Applies what async work left for the window (main::poll), and reads the saved sorts once.
 pub fn poll(s: &mut App) {
     s.nav.coll.ensure_loaded();
+    crate::queue_ui::sync_sortable(s);
     let due: Vec<Later> = std::mem::take(&mut *LATER.lock().unwrap());
     for f in due {
         f(s);

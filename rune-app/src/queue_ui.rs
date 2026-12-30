@@ -14,131 +14,70 @@ use crate::interact::{self, Anchor, Fav, Say};
 use crate::theme::{self, accent};
 use crate::ui::{self, t, white};
 use crate::views::{self, Page};
-use rune::{Drag, El, Phase, Tracked, Tx, col, el, row, spacer, text};
+use rune::{El, Tracked, Tx, col, el, row, spacer, text};
+use rune_kit::{AutoScrollConfig, SortableItem, SortableList, SortableMove, SortableState};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// A row and the gap under it: the drag's step.
+/// A row and the gap under it.
 const ROW_H: f32 = 52.0;
 const GAP: f32 = 4.0;
-const PITCH: f32 = ROW_H + GAP;
 
 static GRIP: rune::Icon = rune::Icon { name: "lucide-grip_vertical", view: 24.0, body: r#"<circle cx="9" cy="12" r="1" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="5" r="1" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="19" r="1" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="15" cy="12" r="1" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="15" cy="5" r="1" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="15" cy="19" r="1" fill="none" stroke="currentColor" stroke-width="2"/>"# };
 
-/// A row being dragged: which (its qid and upcoming index), where it would land, and how far
-/// the pointer has carried it.
-#[derive(Clone, Debug, PartialEq)]
-struct Held {
-    qid: String,
-    from: usize,
-    to: usize,
-    dy: f32,
+/// Default [`SortableState`] for the queue list, configured with frame-paced edge auto-scroll.
+pub fn default_sortable_state() -> SortableState {
+    SortableState::new().auto_scroll(
+        AutoScrollConfig::new()
+            .edge_zone(48.0)
+            .max_speed(840.0)
+            .min_speed(60.0),
+    )
 }
 
 thread_local! {
-    /// The drag in progress. `Tracked`, so the drawer's region rebuilds as it moves. Never dropped (see `signal_path::PANEL`).
-    static HELD: RefCell<std::mem::ManuallyDrop<Tracked<Option<Held>>>> = RefCell::new(std::mem::ManuallyDrop::new(Tracked::new(None)));
+    /// Snapshot of `App.nav.coll.queue_sort` for `panel(v)` (which doesn't take `&App`);
+    /// `Tracked`, so the drawer's region rebuilds as drag or keyboard-lift state changes.
+    static SORT_SNAPSHOT: RefCell<Tracked<SortableState>> = RefCell::new(Tracked::new(default_sortable_state()));
+    /// Set whenever `sync_sortable` observes a `queue_sort` change so `tick()` tells `main::poll`
+    /// to redraw even while playback is paused.
+    static SORT_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn held() -> Option<Held> {
-    HELD.with_borrow(|h| (***h).clone())
+fn sortable_snapshot() -> SortableState {
+    SORT_SNAPSHOT.with_borrow(|s| (**s).clone())
 }
 
-/// The drawer's scroll viewport while the queue shows (it's keyed "drawer-scroll"): its top and
-/// height in the window, and how far it is scrolled of how far it can be.
-#[derive(Clone, Copy, Default)]
-struct Viewport {
-    top: f32,
-    h: f32,
-    offset: f32,
-    max: f32,
-}
-
-/// A drag's edge scrolling (dnd-kit's autoScroll in React's queue): the pointer's window y, the
-/// viewport's offset at the press, and what `drop_index` needs to place the row again as the
-/// list scrolls under a pointer held still.
-#[derive(Clone, Copy)]
-struct Edge {
-    y: f32,
-    from_offset: f32,
-    dy: f32,
-    from: usize,
-    len: usize,
-    mc: usize,
-    divider: bool,
-}
-
-thread_local! {
-    static VIEWPORT: std::cell::Cell<Viewport> = std::cell::Cell::new(Viewport::default());
-    static EDGE: std::cell::Cell<Option<(String, Edge)>> = const { std::cell::Cell::new(None) };
-}
-
-/// Where the drawer's viewport is in the window (its layout; the queue tab only).
-pub fn note_viewport(r: [f32; 4]) {
-    VIEWPORT.with(|v| v.set(Viewport { top: r[1], h: r[3], ..v.get() }));
-}
-
-/// Where the drawer's viewport is scrolled (the queue tab only).
-pub fn note_scroll(p: rune::ScrollPos) {
-    VIEWPORT.with(|v| v.set(Viewport { offset: p.offset[1], max: p.max[1], ..v.get() }));
-}
-
-/// How far to scroll this frame with the pointer at window y `y` in a viewport from `top`,
-/// `h` tall: nothing outside the 48 pt bands at its ends, up to 14 pt a frame at the very edge
-/// (and beyond it), upward negative.
-fn edge_speed(y: f32, top: f32, h: f32) -> f32 {
-    const BAND: f32 = 48.0;
-    const MAX: f32 = 14.0;
-    if h <= 2.0 * BAND {
-        return 0.0;
-    }
-    let up = top + BAND - y;
-    let down = y - (top + h - BAND);
-    if up > 0.0 {
-        -MAX * (up / BAND).min(1.0)
-    } else if down > 0.0 {
-        MAX * (down / BAND).min(1.0)
-    } else {
-        0.0
-    }
-}
-
-/// The pointer's travel through the list: its own, plus how far the list scrolled under it.
-fn list_dy(e: &Edge, offset: f32) -> f32 {
-    e.dy + (offset - e.from_offset)
-}
-
-/// From the window's poll while a row is dragged: near the viewport's top or bottom edge the
-/// list scrolls, a step each frame while the pointer stays there, and the row's landing place
-/// follows. Whether anything the view draws changed.
-pub fn tick(tx: &mut Tx) -> bool {
-    let Some((qid, e)) = EDGE.with(|c| c.take()) else { return false };
-    // (the drag is over however it ended: nothing scrolls on)
-    if held().is_none() {
-        return false;
-    }
-    EDGE.with(|c| c.set(Some((qid.clone(), e))));
-    let v = VIEWPORT.with(|c| c.get());
-    let speed = edge_speed(e.y, v.top, v.h);
-    let to = (v.offset + speed).clamp(0.0, v.max.max(0.0));
-    if speed == 0.0 || (to - v.offset).abs() < 0.5 {
-        return false;
-    }
-    tx.scroll_to_y("drawer-scroll", to);
-    VIEWPORT.with(|c| c.set(Viewport { offset: to, ..v }));
-    let dy = list_dy(&e, to);
-    set_held(Some(Held { qid, from: e.from, to: drop_index(e.from, dy, e.len, e.mc, e.divider), dy }));
-    tx.wake_after(std::time::Duration::from_millis(16));
-    true
-}
-
-fn set_held(v: Option<Held>) {
-    HELD.with_borrow_mut(|h| {
-        if *Tracked::untracked(h) != v {
-            ***h = v;
+/// Keeps `SORT_SNAPSHOT` in sync with `s.nav.coll.queue_sort`; returns `true` when it changed.
+pub(crate) fn sync_sortable(s: &App) -> bool {
+    let cur = Tracked::untracked(&s.nav.coll.queue_sort);
+    let changed = SORT_SNAPSHOT.with_borrow_mut(|snap| {
+        if *Tracked::untracked(snap) != *cur {
+            **snap = cur.clone();
+            true
+        } else {
+            false
         }
     });
+    if changed {
+        SORT_DIRTY.with(|d| d.set(true));
+    }
+    changed
+}
+
+/// Backwards-compatible stub: `SortableList` reads viewport bounds via `watch_scroll_viewport`.
+pub fn note_viewport(_r: [f32; 4]) {}
+
+/// Backwards-compatible stub: `SortableList` reads scroll offsets via `watch_scroll_viewport`.
+pub fn note_scroll(_p: rune::ScrollPos) {}
+
+/// Reports whether `sync_sortable` observed a `SortableState` change since the last poll so
+/// `main::poll` never drops a drawer redraw while playback is paused (removable once `views.rs`
+/// switches to `panel_with(s, v)`).
+pub fn tick(_tx: &mut Tx) -> bool {
+    SORT_DIRTY.with(|d| d.replace(false))
 }
 
 /// The source types a "Playing from" link can open (isNavigableSource).
@@ -166,6 +105,7 @@ pub fn request_nav(p: Option<Page>) {
 
 /// From the main window's poll.
 pub fn apply_nav(s: &mut App) {
+    sync_sortable(s);
     let p = NAV.lock().unwrap().take();
     if let Some(p) = p {
         views::go(s, p);
@@ -219,6 +159,18 @@ fn next_up_from(src: Option<&Source>, key: &str) -> El {
 
 /// The queue tab.
 pub fn panel(v: &View) -> El {
+    let sort_state = sortable_snapshot();
+    panel_with_state(v, &sort_state)
+}
+
+/// The queue tab reading `SortableState` directly from `s` (available for integration cleanup).
+#[allow(dead_code)]
+pub fn panel_with(s: &App, v: &View) -> El {
+    let sort_state = (*s.nav.coll.queue_sort).clone();
+    panel_with_state(v, &sort_state)
+}
+
+fn panel_with_state(v: &View, sort_state: &SortableState) -> El {
     let mut c = col().w_full().gap(24.0);
     if !v.history.is_empty() {
         let mut list = col().w_full().gap(2.0);
@@ -237,7 +189,7 @@ pub fn panel(v: &View) -> El {
             .child(text("Clear").font(t(11.0, 600.0)).color(white(0.7)).a11y_hidden());
         c = c.child(col().w_full().gap(12.0)
             .child(row().w_full().gap(8.0).items_center().child(head).child(spacer()).child(clear))
-            .child(upcoming(v)));
+            .child(upcoming(v, sort_state)));
     }
     if v.queue.is_empty() && v.current.is_none() {
         c = c.child(col().w_full().py(64.0).gap(12.0).items_center()
@@ -247,100 +199,116 @@ pub fn panel(v: &View) -> El {
     c
 }
 
+/// Maps a virtual-row reorder (`vfrom -> vto` in `0..count`, where `divider` occupies virtual
+/// index `mc` when `divider` is true) to the target upcoming index (`0..len`) for
+/// `Cmd::MoveQueued`. Crossing the divider moves the track into the other section.
+fn virtual_move_to_upcoming(vfrom: usize, vto: usize, len: usize, mc: usize, divider: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if !divider {
+        let to = vto.min(len - 1);
+        return (to != vfrom).then_some(to);
+    }
+    if vfrom == mc {
+        return None;
+    }
+    let from = if vfrom > mc { vfrom - 1 } else { vfrom };
+    let to = match vto.cmp(&mc) {
+        std::cmp::Ordering::Less => vto,
+        std::cmp::Ordering::Greater => vto - 1,
+        std::cmp::Ordering::Equal => {
+            if from < mc { mc } else { mc.saturating_sub(1) }
+        }
+    }
+    .min(len - 1);
+    (to != from).then_some(to)
+}
+
 /// The upcoming list, built only while in or near view (a queue can hold thousands): the
-/// manual items, a divider row when the context queue follows them, then the context queue.
-fn upcoming(v: &View) -> El {
+/// manual items, a non-draggable divider row when the context queue follows them, then the
+/// context queue. Driven by `rune_kit::SortableList::virtual_rows` with `AutoScrollConfig` and
+/// keyboard reordering.
+fn upcoming(v: &View, sort_state: &SortableState) -> El {
     let items = Rc::new(v.queue.clone());
-    let mc = v.manual_len.min(items.len());
-    let divider = mc > 0 && mc < items.len();
-    let count = items.len() + divider as usize;
+    let len = items.len();
+    let mc = v.manual_len.min(len);
+    let divider = mc > 0 && mc < len;
+    let count = len + divider as usize;
     // virtual index -> upcoming index (None: the divider)
     let at = move |vi: usize| -> Option<usize> {
         if divider && vi == mc { None } else if divider && vi > mc { Some(vi - 1) } else { Some(vi) }
     };
     let ctx = v.context_source.clone().or(v.source.clone());
-    let hold = held();
     let keys_version = {
         use std::hash::{BuildHasher, BuildHasherDefault};
         BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one((items.iter().map(|q| q.qid.as_str()).collect::<Vec<_>>(), mc))
     };
     let (keys, view) = (items.clone(), Rc::new(v.clone()));
-    col().key("qp-rows").w_full().gap(GAP).growth(rune::GrowthSpec::default()).instant_changes()
-        .virtual_rows(count, ROW_H, move |_: &App, vi| match at(vi) {
-            Some(i) => format!("qp-{}", keys[i].qid).into(),
-            None => "qp-divider".into(),
-        }, move |_: &App, vi| match at(vi) {
-            None => row().key("qp-divider").w_full().h(ROW_H).items_end().pb(10.0).child(next_up_from(ctx.as_ref(), "qp-ctx-source")),
-            Some(i) => queued_row(&view, &items, i, mc, divider, hold.as_ref()),
+    let dragging_id = sort_state.dragging_id().map(str::to_owned);
+    let kit = theme::current_kit();
+    let list = SortableList::<App>::new("qp-rows")
+        .label("Play queue")
+        .gap(GAP)
+        .scroll_viewport_key("drawer-scroll")
+        .state(sort_state, |s: &mut App| {
+            sync_sortable(s);
+            &mut *s.nav.coll.queue_sort
         })
-        .virtual_rows_version(keys_version)
-}
-
-/// Where a drag that started on upcoming item `from` and moved `dy` would land. Rows are
-/// `PITCH` apart; the divider takes a row's place. Dropped on the divider, an item stays in its
-/// own section, at the end nearest it.
-fn drop_index(from: usize, dy: f32, len: usize, mc: usize, divider: bool) -> usize {
-    let vfrom = if divider && from >= mc { from + 1 } else { from };
-    let vlen = len + divider as usize;
-    let vto = (vfrom as f32 + (dy / PITCH).round()).clamp(0.0, (vlen - 1) as f32) as usize;
-    if !divider {
-        return vto;
-    }
-    match vto.cmp(&mc) {
-        std::cmp::Ordering::Less => vto,
-        std::cmp::Ordering::Greater => vto - 1,
-        std::cmp::Ordering::Equal => if from < mc { mc - 1 } else { mc },
-    }
-}
-
-fn queued_row(v: &View, items: &Rc<Vec<QItem>>, i: usize, mc: usize, divider: bool, hold: Option<&Held>) -> El {
-    let item = &items[i];
-    let len = items.len();
-    let dragged = hold.is_some_and(|h| h.qid == item.qid);
-    let mut r = track_row(v, item, Kind::Queued, format!("qp-{}", item.qid));
-    // the drop line, above or below the row it would land on (React's indicator)
-    if let Some(h) = hold.filter(|h| h.to == i && h.from != i) {
-        let y = if h.from > i { -GAP / 2.0 - 1.0 } else { ROW_H + GAP / 2.0 - 1.0 };
-        r = r.child(el().absolute(24.0, y).h(2.0).w_frac(1.0).mr(24.0).radius(1.0).fill(accent()).a11y_hidden());
-    }
-    let (qid, qid_keys, title) = (item.qid.clone(), item.qid.clone(), item.title.clone());
-    let grip = theme::focusable(el().key(format!("qp-{}-grip", item.qid)).role("button").label(format!("Move {title}")))
-        .size(24.0, ROW_H).radius(6.0).items_center().justify_center().cursor(if dragged { rune::Cursor::Grabbing } else { rune::Cursor::Grab })
-        .on_drag(move |_: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
-            // (the viewport's offset at the press, so a list scrolled under the drag counts)
-            Phase::Down => d.data = VIEWPORT.with(|c| c.get().offset),
-            Phase::Move => {
-                let e = Edge { y: d.window_point()[1], from_offset: d.data, dy: d.dy, from: i, len, mc, divider };
-                let dy = list_dy(&e, VIEWPORT.with(|c| c.get().offset));
-                EDGE.with(|c| c.set(Some((qid.clone(), e))));
-                let to = drop_index(i, dy, len, mc, divider);
-                set_held(Some(Held { qid: qid.clone(), from: i, to, dy }));
-                tx.instant();
-                // the poll scrolls at an edge, even with the pointer held still
-                tx.wake_after(std::time::Duration::ZERO);
-            }
-            Phase::Up => {
-                let h = held();
-                EDGE.with(|c| c.set(None));
-                set_held(None);
-                if let Some(h) = h.filter(|h| !d.cancelled() && h.to != h.from) {
-                    controller::send(Cmd::MoveQueued { qid: h.qid, to: h.to });
+        .virtual_rows(
+            count,
+            ROW_H,
+            move |_: &App, vi| match at(vi) {
+                Some(i) => Cow::Owned(keys[i].qid.clone()),
+                None => Cow::Borrowed("qp-divider"),
+            },
+            move |_: &App, vi| match at(vi) {
+                None => {
+                    let label = ctx
+                        .as_ref()
+                        .map_or_else(|| "Next up".to_string(), |s| format!("Next up from {}", s.name));
+                    SortableItem::new(
+                        "qp-divider",
+                        label,
+                        row().key("qp-divider").w_full().h(ROW_H).items_end().pb(10.0).child(next_up_from(ctx.as_ref(), "qp-ctx-source")),
+                    )
+                    .draggable(false)
                 }
+                Some(i) => queued_item(&view, &items[i], dragging_id.as_deref()),
+            },
+        )
+        .virtual_draggable(move |_: &App, vi| !(divider && vi == mc))
+        .virtual_rows_version(keys_version)
+        .on_drag_start(|s: &mut App| { sync_sortable(s); })
+        .on_move(move |s: &mut App, mv: SortableMove| {
+            sync_sortable(s);
+            if let Some(to) = virtual_move_to_upcoming(mv.from_index, mv.to_index, len, mc, divider) {
+                controller::send(Cmd::MoveQueued { qid: mv.item_id, to });
             }
         })
-        // (arrow keys: a step up or down, Page Up/Down ten)
-        .on_step(move |_: &mut App, dir: i32, _| {
-            let to = (i as i64 - dir as i64).clamp(0, len as i64 - 1) as usize;
-            if to != i {
-                controller::send(Cmd::MoveQueued { qid: qid_keys.clone(), to });
-            }
-        })
-        .child(rune::icon(&GRIP, 14.0).color(white(0.35)).a11y_hidden());
-    let mut line = row().w_full().gap(4.0).items_center().child(grip).child(r.grow(1.0).min_w(0.0));
-    if dragged {
-        line = line.opacity(0.3).offset(0.0, hold.map_or(0.0, |h| h.dy));
-    }
-    line
+        .build(&kit);
+    col().w_full().on_focus_within_change(|s: &mut App, _, _| { sync_sortable(s); }).child(list)
+}
+
+fn queued_item(v: &View, item: &QItem, dragging_id: Option<&str>) -> SortableItem {
+    let dragged = dragging_id == Some(item.qid.as_str());
+    let qid = item.qid.clone();
+    let title = item.title.clone();
+    let r = track_row(v, item, Kind::Queued, format!("qp-{}", item.qid));
+    SortableItem::with_handle(qid.clone(), title.clone(), move |handle| {
+        let grip = handle.bind(
+            el().key(format!("qp-{qid}-grip"))
+                .role("button")
+                .label(format!("Move {title}"))
+                .size(24.0, ROW_H)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .cursor(if dragged { rune::Cursor::Grabbing } else { rune::Cursor::Grab })
+                .child(rune::icon(&GRIP, 14.0).color(white(0.35)).a11y_hidden()),
+        );
+        row().w_full().gap(4.0).items_center().child(grip).child(r.grow(1.0).min_w(0.0))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -423,37 +391,25 @@ fn track_row(v: &View, item: &QItem, kind: Kind, key: String) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::drop_index;
+    use super::virtual_move_to_upcoming;
 
     #[test]
-    fn a_drag_scrolls_only_near_the_edges() {
-        assert_eq!(super::edge_speed(300.0, 100.0, 600.0), 0.0);
-        assert!(super::edge_speed(110.0, 100.0, 600.0) < 0.0);
-        assert_eq!(super::edge_speed(40.0, 100.0, 600.0), -14.0);
-        assert!(super::edge_speed(690.0, 100.0, 600.0) > 0.0);
-        assert_eq!(super::edge_speed(900.0, 100.0, 600.0), 14.0);
-        // a viewport too short for both bands doesn't scroll
-        assert_eq!(super::edge_speed(100.0, 100.0, 90.0), 0.0);
-        // the landing place counts the list scrolled under the pointer
-        let e = super::Edge { y: 0.0, from_offset: 100.0, dy: 20.0, from: 0, len: 5, mc: 0, divider: false };
-        assert_eq!(super::list_dy(&e, 212.0), 132.0);
+    fn reorders_without_divider() {
+        assert_eq!(virtual_move_to_upcoming(0, 0, 5, 0, false), None);
+        assert_eq!(virtual_move_to_upcoming(0, 1, 5, 0, false), Some(1));
+        assert_eq!(virtual_move_to_upcoming(4, 0, 5, 0, false), Some(0));
+        assert_eq!(virtual_move_to_upcoming(1, 9, 5, 0, false), Some(4));
     }
 
     #[test]
-    fn drags_land_by_whole_rows() {
-        // five items, no divider
-        assert_eq!(drop_index(0, 10.0, 5, 0, false), 0);
-        assert_eq!(drop_index(0, 60.0, 5, 0, false), 1);
-        assert_eq!(drop_index(4, -1000.0, 5, 0, false), 0);
-        assert_eq!(drop_index(1, 1000.0, 5, 0, false), 4);
-    }
-
-    #[test]
-    fn the_divider_keeps_an_item_in_its_section() {
-        // two manual, three context: virtual rows m0 m1 | c2 c3 c4
-        assert_eq!(drop_index(1, 56.0, 5, 2, true), 1, "manual dropped on the divider stays last manual");
-        assert_eq!(drop_index(2, -56.0, 5, 2, true), 2, "context dropped on the divider stays first context");
-        assert_eq!(drop_index(0, 168.0, 5, 2, true), 2, "past the divider joins the context queue");
-        assert_eq!(drop_index(3, -168.0, 5, 2, true), 1, "above it joins the manual items");
+    fn reorders_across_the_manual_context_divider() {
+        // two manual, three context: virtual rows 0:m0, 1:m1, 2:DIV, 3:c2, 4:c3, 5:c4
+        assert_eq!(virtual_move_to_upcoming(2, 0, 5, 2, true), None, "divider is not draggable");
+        assert_eq!(virtual_move_to_upcoming(0, 1, 5, 2, true), Some(1), "reorders within manual");
+        assert_eq!(virtual_move_to_upcoming(1, 2, 5, 2, true), Some(2), "last manual crossing divider joins context");
+        assert_eq!(virtual_move_to_upcoming(0, 3, 5, 2, true), Some(2), "manual dropped past divider joins context");
+        assert_eq!(virtual_move_to_upcoming(3, 2, 5, 2, true), Some(1), "first context crossing divider joins manual");
+        assert_eq!(virtual_move_to_upcoming(4, 1, 5, 2, true), Some(1), "context dropped above divider joins manual");
+        assert_eq!(virtual_move_to_upcoming(3, 5, 5, 2, true), Some(4), "reorders within context");
     }
 }

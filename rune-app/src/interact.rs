@@ -15,6 +15,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::{El, Side, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune_kit::headless::toast::{Toast as HeadlessToast, ToastRegion as HeadlessToastRegion};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, ToastEffect, ToastEvent, ToastPage, ToastStack};
 use serde_json::{Value, json};
 use sone_core::host::Manager;
 use sone_core::AppState;
@@ -314,16 +316,62 @@ enum ToastAction {
     OpenUrl(String),
 }
 
-struct Toast {
-    id: u64,
+#[derive(Clone)]
+struct ToastData {
     msg: String,
     kind: Kind,
-    until: Instant,
     action: Option<(String, ToastAction)>,
 }
 
-static TOASTS: LazyLock<Mutex<Vec<Toast>>> = LazyLock::new(Default::default);
-static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
+#[derive(Default)]
+struct ToastStore {
+    stack: ToastStack<ToastData>,
+    hovered: bool,
+    focused: bool,
+}
+
+impl ToastStore {
+    fn sync_pause(&mut self, now: f64) -> Option<Duration> {
+        let active = self.hovered || self.focused;
+        if active {
+            self.stack.step(ToastEvent::PointerOver { now });
+            None
+        } else {
+            self.stack.step(ToastEvent::PointerLeft { now });
+            self.stack.next_due().map(|due| Duration::from_secs_f64((due - now).max(0.0)))
+        }
+    }
+
+    fn tick(&mut self, now: f64) -> (bool, Option<Duration>) {
+        let fx = self.stack.step(ToastEvent::Tick { now });
+        let closed = fx.into_iter().any(|e| matches!(e, ToastEffect::Closed(_)));
+        if self.stack.entries().is_empty() {
+            self.hovered = false;
+            self.focused = false;
+        }
+        let next = self.stack.next_due().map(|due| Duration::from_secs_f64((due - now).max(0.0)));
+        (closed, next)
+    }
+
+    fn dismiss(&mut self, id: u64, now: f64) {
+        self.stack.step(ToastEvent::Dismissed { id: Some(id), now });
+        if self.stack.entries().is_empty() {
+            self.hovered = false;
+            self.focused = false;
+        } else if self.hovered || self.focused {
+            // `ToastStack` auto-collapses on 2 -> 1 dismiss; keep the remaining toast paused
+            // while the pointer or keyboard focus is still inside the toast region.
+            self.sync_pause(now);
+        }
+    }
+}
+
+static TOAST_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static TOASTS: LazyLock<Mutex<ToastStore>> = LazyLock::new(Default::default);
+
+fn toast_now() -> f64 {
+    TOAST_EPOCH.elapsed().as_secs_f64()
+}
 
 pub fn toast(msg: String, kind: Kind) {
     push_toast(msg, kind, Duration::from_millis(3000), None);
@@ -336,29 +384,24 @@ pub fn toast_long(msg: String, kind: Kind, life: Duration, link: Option<(&str, S
 }
 
 fn push_toast(msg: String, kind: Kind, life: Duration, action: Option<(String, ToastAction)>) {
-    let id = NEXT_TOAST.fetch_add(1, Ordering::Relaxed);
-    // A toast raised while the window is away starts its time when the window comes back.
-    let from = TOASTS_HELD.lock().unwrap().unwrap_or_else(Instant::now);
-    TOASTS.lock().unwrap().push(Toast { id, msg, kind, until: from + life, action });
+    let key = format!("{kind:?}:{msg}:{}", action.as_ref().map_or("", |(l, _)| l.as_str()));
+    let options = ToastData { msg, kind, action };
+    TOASTS.lock().unwrap().stack.step(ToastEvent::Shown {
+        key,
+        options,
+        secs: Some(life.as_secs_f64()),
+        now: toast_now(),
+    });
     bump_toasts();
 }
 
-/// Since when the main window has been off screen, while it is: the toasts' time stands still
-/// meanwhile, as Sonner holds its toasts while `document.hidden`, so none expires unseen.
-static TOASTS_HELD: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// The main window went off screen (`held`) or came back: holds the toasts' time while it's
-/// away, and gives each back what it had left when it returns.
+/// The main window went off screen (`held`) or came back: delegates to `ToastStack`'s
+/// `ToastPage::Hidden` / `ToastPage::Shown` so timers pause while off screen and resume with
+/// their remaining duration on return.
 pub fn hold_toasts(held: bool) {
-    let mut since = TOASTS_HELD.lock().unwrap();
-    if held {
-        since.get_or_insert_with(Instant::now);
-    } else if let Some(at) = since.take() {
-        let away = at.elapsed();
-        for t in TOASTS.lock().unwrap().iter_mut() {
-            t.until += away;
-        }
-    }
+    let page = if held { ToastPage::Hidden } else { ToastPage::Shown };
+    TOASTS.lock().unwrap().stack.step(ToastEvent::Page { page, now: toast_now() });
+    bump_toasts();
 }
 
 /// Has a screen reader say the new track ("Title by Artist", politely) once per track change:
@@ -385,42 +428,66 @@ pub fn announce_track(tx: &mut Tx) {
     tx.announce(words, rune::LiveRegion::Polite);
 }
 
-/// Drop expired toasts; how long until the next one expires (for the poll's wake). Nothing
-/// expires while [`hold_toasts`] holds them.
+/// Drop expired toasts via `ToastStack`; returns how long until the next toast expires (for the
+/// poll's wake). Returns `None` while paused by hover, focus, or `ToastPage::Hidden`.
 pub fn toast_tick() -> Option<Duration> {
-    if TOASTS_HELD.lock().unwrap().is_some() {
-        return None;
-    }
-    let mut v = TOASTS.lock().unwrap();
-    let before = v.len();
-    let now = Instant::now();
-    v.retain(|t| t.until > now);
-    if v.len() != before {
+    let (closed, next) = TOASTS.lock().unwrap().tick(toast_now());
+    if closed {
         bump_toasts();
     }
-    v.iter().map(|t| t.until - now).min()
+    next
 }
 
 fn dismiss_toast(id: u64) {
-    TOASTS.lock().unwrap().retain(|t| t.id != id);
+    TOASTS.lock().unwrap().dismiss(id, toast_now());
     bump_toasts();
 }
 
-/// The toast stack, bottom-centre above the player bar (ToastContext: newest at the bottom).
+fn set_toast_hover(inside: bool, tx: &mut Tx) {
+    let mut store = TOASTS.lock().unwrap();
+    if store.hovered == inside {
+        tx.live_only();
+        return;
+    }
+    store.hovered = inside;
+    if let Some(next) = store.sync_pause(toast_now()) {
+        tx.wake_after(next.min(Duration::from_millis(200)));
+    }
+    tx.live_only();
+}
+
+fn set_toast_focus(within: bool, tx: &mut Tx) {
+    let mut store = TOASTS.lock().unwrap();
+    if store.focused == within {
+        tx.live_only();
+        return;
+    }
+    store.focused = within;
+    if let Some(next) = store.sync_pause(toast_now()) {
+        tx.wake_after(next.min(Duration::from_millis(200)));
+    }
+    tx.live_only();
+}
+
+/// The toast stack, bottom-centre above the player bar (ToastContext: newest at the bottom),
+/// backed by `rune_headless::toast` (`ToastStack`, `Toast`, `ToastRegion`) with SONE's frosted
+/// glass surface and hover/focus-within timer pause.
 pub fn toast_layer() -> Option<El> {
-    let v = TOASTS.lock().unwrap();
-    if v.is_empty() {
+    let store = TOASTS.lock().unwrap();
+    let entries = store.stack.entries();
+    if entries.is_empty() {
         return None;
     }
-    let mut stack = col().gap(8.0).items_center();
-    for toast in v.iter() {
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let toast = &entry.options;
         let (dot_bg, dot) = match toast.kind {
             Kind::Success => (theme::success(), G::Check),
             Kind::Error => (theme::danger(), G::Close),
             Kind::Info => (white(0.25), G::Check),
         };
-        let id = toast.id;
-        let mut r = theme::overlay_surface(row().key(format!("toast-{id}")).role("status").label(&toast.msg).gap(10.0).px(14.0).h(40.0).items_center(), theme::Overlay::Toast)
+        let id = entry.id;
+        let mut r = theme::overlay_surface(row().gap(10.0).px(14.0).h(40.0).items_center(), theme::Overlay::Toast)
             .child(el().size(18.0, 18.0).radius(9.0).fill(dot_bg).items_center().justify_center().child(glyph(dot, 12.0, white(0.98))))
             .child(text(toast.msg.clone()).font(t(13.0, 500.0)).color(white(0.92)).a11y_hidden());
         if let Some((label, action)) = &toast.action {
@@ -439,9 +506,24 @@ pub fn toast_layer() -> Option<El> {
                 .on_press(move |_: &mut App| dismiss_toast(id))
                 .child(glyph(G::Close, 14.0, white(0.55))),
         );
-        stack = stack.child(r);
+        let role = if toast.kind == Kind::Error { "alert" } else { "status" };
+        items.push(
+            HeadlessToast::new(format!("toast-{id}"))
+                .role(role)
+                .label(&toast.msg)
+                .content(r)
+                .build(),
+        );
     }
-    Some(row().pin(Some(0.0), None, Some(0.0), Some(104.0)).justify_center().child(stack))
+    drop(store);
+    let region = HeadlessToastRegion::new()
+        .gap(8.0)
+        .on_hover_change(|_: &mut App, inside, tx| set_toast_hover(inside, tx))
+        .on_focus_within_change(|_: &mut App, within, tx| set_toast_focus(within, tx))
+        .toasts(items)
+        .build()
+        .items_center();
+    Some(row().pin(Some(0.0), None, Some(0.0), Some(104.0)).justify_center().hover_passes_below().child(region))
 }
 
 fn run_toast_action(a: ToastAction) {
@@ -500,8 +582,8 @@ pub enum Anchor {
 
 #[derive(Clone, Debug)]
 pub enum Sub {
-    /// Beside the menu's "Add to playlist" item, or (`below`) under a track row's "+" button.
-    AddToPlaylist { ids: Vec<u64>, all: bool, query: TextEdit, anchor: String, below: bool },
+    /// Beside the menu's "Add to playlist" item, or standalone under a track row's "+" button.
+    AddToPlaylist { ids: Vec<u64>, all: bool, query: TextEdit },
     /// Move to folder (library.rs): `all` shows every folder, found by `query`.
     MoveToFolder { uuid: String, label: String, all: bool, query: TextEdit },
     /// Go to artist's list of the track's artists (beside the menu's "Go to artist").
@@ -516,8 +598,6 @@ pub struct Ctx {
     pub confirm_delete: bool,
     /// False when only the submenu shows (a row's "+" opens the playlist picker by itself).
     pub menu: bool,
-    /// A submenu about to open or close on hover (see `tick_hover`).
-    pub intent: Option<Intent>,
 }
 
 /// Which submenu an item opens.
@@ -528,19 +608,6 @@ pub enum Which {
     /// Go to artist, on a track with several artists.
     Artist,
 }
-
-/// Hover intent, as desktop menus have it (React SONE opens submenus on click only; this port
-/// also opens them on hover). Resting on a submenu item opens it after `OPEN_DELAY`; hovering
-/// another item closes an open submenu after `CLOSE_DELAY`, unless the pointer reaches the
-/// submenu first, so a diagonal move towards it doesn't close it on the way.
-#[derive(Clone, Copy, Debug)]
-pub enum Intent {
-    Open(Which, Instant),
-    Close(Instant),
-}
-
-const OPEN_DELAY: Duration = Duration::from_millis(150);
-const CLOSE_DELAY: Duration = Duration::from_millis(300);
 
 /// The create-playlist dialog (CreatePlaylistModal), with the tracks to add once it exists.
 #[derive(Clone, Debug)]
@@ -570,13 +637,13 @@ fn new_menu() -> u64 {
 
 pub fn open_track(s: &mut App, track: Value, playlist: Option<InPlaylist>, anchor: Anchor) {
     new_menu();
-    s.nav.ctx = Some(Ctx { target: Target::Track { track, playlist }, anchor, sub: None, confirm_delete: false, menu: true, intent: None });
+    s.nav.ctx = Some(Ctx { target: Target::Track { track, playlist }, anchor, sub: None, confirm_delete: false, menu: true });
 }
 
 pub fn open_media(s: &mut App, item: Value, anchor: Anchor) {
     if let Some(kind) = Media::of(&item) {
         new_menu();
-        s.nav.ctx = Some(Ctx { target: Target::Media { item, kind }, anchor, sub: None, confirm_delete: false, menu: true, intent: None });
+        s.nav.ctx = Some(Ctx { target: Target::Media { item, kind }, anchor, sub: None, confirm_delete: false, menu: true });
     }
 }
 
@@ -586,11 +653,10 @@ pub fn open_add_below(s: &mut App, track: Value, button_key: String) {
     new_menu();
     s.nav.ctx = Some(Ctx {
         target: Target::Track { track, playlist: None },
-        anchor: Anchor::Below(button_key.clone()),
-        sub: Some(Sub::AddToPlaylist { ids: vec![id], all: false, query: TextEdit::new(""), anchor: button_key, below: true }),
+        anchor: Anchor::Below(button_key),
+        sub: Some(Sub::AddToPlaylist { ids: vec![id], all: false, query: TextEdit::new("") }),
         confirm_delete: false,
         menu: false,
-        intent: None,
     });
     data::want(Key::AllPlaylists);
 }
@@ -614,80 +680,61 @@ fn close(s: &mut App) {
     s.nav.ctx = None;
 }
 
-fn mi(key: &str, label: &str, g: G, accent: bool, enabled: bool, on: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let (fg, ic) = if accent { (white(0.95), theme::accent()) } else { (white(0.78), white(0.5)) };
-    let mut r = row().key(key.to_string()).role("button").label(label).w_full().radius(MENU_ROW_R).px(16.0).h(40.0).gap(12.0).items_center()
-        .child(glyph(g, 18.0, ic))
-        .child(text(label.to_string()).font(t(14.0, 500.0)).color(fg).truncate().a11y_hidden());
-    if enabled {
-        r = theme::focusable_row(r).hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press(on);
+/// Mounts a [`rune_kit::Menu`] overlay positioned according to `anchor`:
+/// - `Anchor::Point(x, y)` uses `Menu::at` / `context_menu` point anchoring (flipping inside the
+///   window with no dummy anchor element in SONE).
+/// - `Anchor::Below(key)` anchors the built menu surface directly below `key` (`Align::End`) and
+///   returns keyboard focus to `key` on close.
+pub(crate) fn mount_menu(menu: Menu, anchor: &Anchor, gutter: f32, kit: &Kit, layer: &mut Vec<El>) {
+    match anchor {
+        Anchor::Point(x, y) => {
+            menu.at(*x, *y).open(true).build_overlay(kit, layer);
+        }
+        Anchor::Below(key) => {
+            let start = layer.len();
+            menu.placement(Placement::BottomEnd)
+                .gutter(gutter)
+                .focus_return(key.clone())
+                .open(true)
+                .build_overlay(kit, layer);
+            if let Some(surface) = layer[start..].iter_mut().find(|e| e.key_ref().is_some_and(|k| k.ends_with("-menu"))) {
+                let s = std::mem::replace(surface, el());
+                *surface = s.anchored_fit(key.clone(), Side::Bottom, rune::Align::End, gutter);
+            }
+        }
+    }
+}
+
+fn mi(key: &str, label: &str, g: G, accent: bool, enabled: bool, on: impl Fn(&mut App, &mut Tx) + 'static) -> MenuItem {
+    let mut item = MenuItem::new(label).key(key);
+    item = if accent {
+        item.lead(glyph(g, 16.0, theme::accent()))
     } else {
-        r = r.opacity(0.4);
-    }
-    r.on_hover_change(|s: &mut App, inside, tx| if inside { hover_plain(s, tx) })
-}
-
-/// The pointer is on an item that opens no submenu: close an open one, after the grace delay.
-fn hover_plain(s: &mut App, tx: &mut Tx) {
-    if let Some(c) = &mut s.nav.ctx
-        && c.menu
-        && c.sub.is_some()
-    {
-        c.intent = Some(Intent::Close(Instant::now() + CLOSE_DELAY));
-        tx.wake_after(CLOSE_DELAY);
+        item.icon(crate::glyph::lucide(g))
+    };
+    if enabled {
+        item.on_select_tx(on)
+    } else {
+        item.aria_disabled(true)
     }
 }
 
-fn mi_danger(key: &str, label: &str, on: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let red = theme::danger();
-    theme::focusable_row(row().key(key.to_string()).role("button").label(label)).w_full().radius(MENU_ROW_R).px(16.0).h(40.0).gap(12.0).items_center()
-        .hover(white(0.06)).cursor(rune::Cursor::Pointer).on_press(on)
-        .on_hover_change(|s: &mut App, inside, tx| if inside { hover_plain(s, tx) })
-        .child(glyph(G::Trash, 18.0, red))
-        .child(text(label.to_string()).font(t(14.0, 500.0)).color(red).a11y_hidden())
+fn mi_danger(key: &str, label: &str, on: impl Fn(&mut App, &mut Tx) + 'static) -> MenuItem {
+    MenuItem::new(label)
+        .key(key)
+        .icon(crate::glyph::lucide(G::Trash))
+        .danger(true)
+        .on_select_tx(on)
 }
 
-fn mi_sub(key: &str, label: &str, g: G, open: bool, which: Which) -> El {
-    theme::focusable_row(row().key(key.to_string()).role("button").label(label)).w_full().radius(MENU_ROW_R).px(16.0).h(40.0).gap(12.0).items_center()
-        .fill(if open { white(0.06) } else { rune::Color::TRANSPARENT }).hover(white(0.06)).cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut App| {
-            if let Some(c) = &mut s.nav.ctx {
-                c.intent = None;
-            }
-            open_sub(s, which);
-        })
-        .on_hover_change(move |s: &mut App, inside, tx| {
-            let Some(c) = &mut s.nav.ctx else { return };
-            if inside {
-                tx.wake_after(OPEN_DELAY);
-            }
-            let showing = matches!((&c.sub, which), (Some(Sub::AddToPlaylist { .. }), Which::Add) | (Some(Sub::MoveToFolder { .. }), Which::Move) | (Some(Sub::Artists), Which::Artist));
-            c.intent = match (inside, showing, c.intent) {
-                (true, true, _) => None,
-                (true, false, _) => Some(Intent::Open(which, Instant::now() + OPEN_DELAY)),
-                (false, _, Some(Intent::Open(w, _))) if w == which => None,
-                (false, _, i) => i,
-            };
-        })
-        .child(glyph(g, 18.0, white(0.5)))
-        .child(text(label.to_string()).font(t(14.0, 500.0)).color(white(0.78)).a11y_hidden())
-        .child(spacer())
-        .child(glyph(G::ChevronRight, 16.0, white(0.5)))
-}
-
-fn sep() -> El {
-    el().w_full().h(1.0).my(4.0).fill(white(0.08))
-}
-
-/// A menu's padding, and its rows' corner radius, concentric with the menu's corners.
-const MENU_PAD: f32 = 4.0;
-const MENU_ROW_R: f32 = theme::inset_radius(MENU_PAD);
-
-fn panel(key: &str, w: f32) -> El {
-    // a press on the menu's own padding isn't an outside click; Up and Down move between items
-    theme::overlay_surface(col().key(key.to_string()).role("menu").w(w).padding(MENU_PAD), theme::Overlay::Menu)
-        .focus_group()
-        .on_press(|_: &mut App| {})
+fn mi_sub(key: &str, label: &str, g: G, entries: Vec<MenuEntry>, open: bool, min_width: f32, which: Which) -> MenuItem {
+    MenuItem::new(label)
+        .key(key)
+        .icon(crate::glyph::lucide(g))
+        .submenu(entries, open)
+        .submenu_min_width(min_width)
+        .submenu_gutter(4.0)
+        .on_submenu(move |s: &mut App, next_open: bool| set_sub(s, which, next_open))
 }
 
 fn track_id(t: &Value) -> u64 {
@@ -729,33 +776,32 @@ fn own_playlist(item: &Value) -> bool {
 pub fn overlay(s: &App) -> Vec<El> {
     let mut out = vec![];
     if let Some(c) = &s.nav.ctx {
-        // One full-window layer holds the menu, its submenu and the confirmation. It's modal, so
-        // the page behind is inert while a menu is open (no hover there); a press on the layer
-        // itself is an outside click, which closes the menu (useContextMenu's outside mousedown).
-        let mut layer = el().key("ctx-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .modal(false, |s: &mut App| { on_escape(s); })
-            .on_press(|s: &mut App| close(s)).on_secondary_press(|s: &mut App, _, _| close(s));
-        let mut push = |e: El| layer = std::mem::replace(&mut layer, el()).child(e);
-        let (menu, sub) = match &c.target {
-            Target::Track { track, playlist } => (track_menu(track, playlist.as_ref(), c, &s.nav.page), track_sub(s, c)),
-            Target::Media { item, kind } => (media_menu(item, *kind, c), track_sub(s, c)),
-        };
-        if c.menu {
-            match &c.anchor {
-                Anchor::Point(x, y) => {
-                    push(el().key("ctx-point").pin(Some(*x), Some(*y), None, None).size(1.0, 1.0));
-                    push(menu.anchored("ctx-point", Side::Bottom, rune::Align::Start, 0.0));
+        if c.confirm_delete {
+            out.push(confirm_delete(c));
+        } else {
+            let kit = theme::current_kit();
+            if c.menu {
+                let menu = match &c.target {
+                    Target::Track { track, playlist } => track_menu(track, playlist.as_ref(), c, &s.nav.page),
+                    Target::Media { item, kind } => media_menu(s, item, *kind, c),
+                };
+                mount_menu(menu, &c.anchor, 4.0, &kit, &mut out);
+            } else if let Some(Sub::AddToPlaylist { ids, all, query }) = &c.sub {
+                let mut m = Menu::new("ctx-add-only")
+                    .label("Add to playlist")
+                    .min_width(300.0)
+                    .on_close(close);
+                for entry in add_submenu_entries(ids, *all, query) {
+                    m = match entry {
+                        MenuEntry::Item(i) => m.item(*i),
+                        MenuEntry::Separator => m.separator(),
+                        MenuEntry::Label(l) => m.group_label(l),
+                        MenuEntry::Custom(e) => m.custom(e),
+                    };
                 }
-                Anchor::Below(key) => push(menu.anchored(key.clone(), Side::Bottom, rune::Align::End, 4.0)),
+                mount_menu(m, &c.anchor, 6.0, &kit, &mut out);
             }
         }
-        if let Some(sub) = sub {
-            push(sub);
-        }
-        if c.confirm_delete {
-            push(confirm_delete(c));
-        }
-        out.push(layer);
     }
     if let Some(cr) = &s.nav.create {
         out.push(create_modal(cr));
@@ -763,7 +809,7 @@ pub fn overlay(s: &App) -> Vec<El> {
     out
 }
 
-fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page) -> El {
+fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page) -> Menu {
     let id = track_id(track);
     let title = title_of(track);
     let d = data::data(track);
@@ -786,20 +832,27 @@ fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page
         (true, true) => "Remove from Loved videos",
         (true, false) => "Add to Loved videos",
     };
-    let mut m = panel("ctx-menu", 240.0)
-        .child(mi("ctx-next", "Play next", G::ListEnd, false, ok, move |s, _| {
+    let (add_entries, add_open) = match &c.sub {
+        Some(Sub::AddToPlaylist { ids, all, query }) => (add_submenu_entries(ids, *all, query), true),
+        _ => (Vec::new(), false),
+    };
+    let mut m = Menu::new("ctx")
+        .label("Track options")
+        .min_width(240.0)
+        .on_close(close)
+        .item(mi("ctx-next", "Play next", G::ListEnd, false, ok, move |s, _| {
             queue_track(item1.clone(), true);
             toast(format!("\"{}\" will play next", clip(&t1, 28)), Kind::Success);
             close(s);
         }))
-        .child(mi("ctx-queue", "Add to play queue", G::ListPlus, false, ok, move |s, _| {
+        .item(mi("ctx-queue", "Add to play queue", G::ListPlus, false, ok, move |s, _| {
             queue_track(item2.clone(), false);
             toast(format!("Added \"{}\" to queue", clip(&t2, 28)), Kind::Success);
             close(s);
         }))
-        .child(sep())
-        .child(mi_sub("ctx-add", "Add to playlist", G::List, matches!(c.sub, Some(Sub::AddToPlaylist { .. })), Which::Add))
-        .child(mi("ctx-love", love_label, if loved { G::HeartFilled } else { G::Heart }, loved, true, move |s, _| {
+        .separator()
+        .item(mi_sub("ctx-add", "Add to playlist", G::List, add_entries, add_open, 300.0, Which::Add))
+        .item(mi("ctx-love", love_label, if loved { G::HeartFilled } else { G::Heart }, loved, true, move |s, _| {
             toggle_fav(fav, id.to_string(), t3.clone(), if video { Say::LovedVideo } else { Say::Loved });
             close(s);
         }));
@@ -813,7 +866,7 @@ fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page
     let artists = menu_artists(d, page);
     let album = d["album"]["id"].as_u64().filter(|a| *page != Page::Album(*a));
     if radio || album.is_some() || !artists.is_empty() {
-        m = m.child(sep());
+        m = m.separator();
     }
     let radio_el = if radio {
         let (t4, artist) = (title.clone(), data::artist_of(track));
@@ -844,7 +897,7 @@ fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page
     // Go to album (also beyond the original): not on that album's own page, where it would go
     // nowhere, and only when the track (or video) names its album.
     if let Some(aid) = album {
-        m = m.child(mi("ctx-album", "Go to album", G::Disc, false, true, move |s, _| {
+        m = m.item(mi("ctx-album", "Go to album", G::Disc, false, true, move |s, _| {
             close(s);
             views::go(s, Page::Album(aid));
         }));
@@ -853,23 +906,27 @@ fn track_menu(track: &Value, playlist: Option<&InPlaylist>, c: &Ctx, page: &Page
         [] => {}
         [(_, aid)] => {
             let aid = *aid;
-            m = m.child(mi("ctx-artist", "Go to artist", G::User, false, true, move |s, _| {
+            m = m.item(mi("ctx-artist", "Go to artist", G::User, false, true, move |s, _| {
                 close(s);
                 views::go(s, Page::Artist(aid));
             }));
         }
-        _ => m = m.child(mi_sub("ctx-artist", "Go to artist", G::User, matches!(c.sub, Some(Sub::Artists)), Which::Artist)),
+        _ => {
+            let artists_open = matches!(c.sub, Some(Sub::Artists));
+            let entries = if artists_open { artist_submenu_entries(&artists) } else { Vec::new() };
+            m = m.item(mi_sub("ctx-artist", "Go to artist", G::User, entries, artists_open, 220.0, Which::Artist));
+        }
     }
     if let Some(r) = radio_el {
-        m = m.child(r);
+        m = m.item(r);
     }
-    m = m.child(sep()).child(mi("ctx-share", "Share", G::Link, false, true, move |s, tx| {
+    m = m.separator().item(mi("ctx-share", "Share", G::Link, false, true, move |s, tx| {
         share(tx, share_url(if video { "video" } else { "track" }, &id.to_string()));
         close(s);
     }));
     if let Some(p) = playlist {
         let (p, t6) = (p.clone(), title.clone());
-        m = m.child(sep()).child(mi_danger("ctx-remove", "Remove from playlist", move |s, _| {
+        m = m.separator().item(mi_danger("ctx-remove", "Remove from playlist", move |s, _| {
             close(s);
             remove_from_playlist(p.clone(), t6.clone());
         }));
@@ -953,22 +1010,24 @@ fn track_artists(d: &Value) -> Vec<(String, u64)> {
     out
 }
 
-/// Go to artist's submenu: each artist by name, opening their page.
-fn artists_menu(artists: &[(String, u64)]) -> El {
-    let mut m = panel("ctx-sub", 240.0).anchored("ctx-artist", Side::Right, rune::Align::Start, 6.0);
-    for (i, (name, aid)) in artists.iter().enumerate() {
-        let aid = *aid;
-        // a menu row, as `mi` draws them (but hovering it keeps its submenu open)
-        m = m.child(theme::focusable_row(row().key(format!("ctx-artist-{i}")).role("button").label(name.as_str())).w_full().radius(MENU_ROW_R).px(16.0).h(40.0).gap(12.0).items_center()
-            .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
-                close(s);
-                views::go(s, Page::Artist(aid));
-            })
-            .child(glyph(G::User, 18.0, white(0.5)))
-            .child(text(name.clone()).font(t(14.0, 500.0)).color(white(0.78)).truncate().a11y_hidden()));
-    }
-    m
+/// Go to artist's submenu entries: each artist by name, opening their page.
+fn artist_submenu_entries(artists: &[(String, u64)]) -> Vec<MenuEntry> {
+    artists
+        .iter()
+        .enumerate()
+        .map(|(i, (name, aid))| {
+            let aid = *aid;
+            MenuEntry::item(
+                MenuItem::new(name.clone())
+                    .key(format!("ctx-artist-{i}"))
+                    .icon(crate::glyph::lucide(G::User))
+                    .on_select(move |s: &mut App| {
+                        close(s);
+                        views::go(s, Page::Artist(aid));
+                    }),
+            )
+        })
+        .collect()
 }
 
 static PENDING_NAV: LazyLock<Mutex<Option<Page>>> = LazyLock::new(Default::default);
@@ -982,32 +1041,43 @@ fn go_radio(s: &mut App, mix: String, title: &str, artist: &str) {
     views::go(s, Page::Mix(mix, format!("{title} Radio"), format!("Based on {artist}")));
 }
 
-fn media_menu(item: &Value, kind: Media, c: &Ctx) -> El {
+fn media_menu(s: &App, item: &Value, kind: Media, c: &Ctx) -> Menu {
     let id = media_id(item, kind);
     let label = title_of(item);
     let it = item.clone();
     let (l1, l2, l3) = (label.clone(), label.clone(), label.clone());
     let (i1, i2, i3) = (it.clone(), it.clone(), it.clone());
-    let mut m = panel("ctx-menu", 240.0)
-        .child(mi("ctx-playnow", "Play now", G::Play, false, true, move |s, _| {
+    let (add_entries, add_open) = match &c.sub {
+        Some(Sub::AddToPlaylist { ids, all, query }) => (add_submenu_entries(ids, *all, query), true),
+        _ => (Vec::new(), false),
+    };
+    let mut m = Menu::new("ctx")
+        .label("Media options")
+        .min_width(240.0)
+        .on_close(close)
+        .item(mi("ctx-playnow", "Play now", G::Play, false, true, move |s, _| {
             play_media(&i1, kind);
             toast(format!("Now playing \"{}\"", clip(&l1, 28)), Kind::Success);
             close(s);
         }))
-        .child(mi("ctx-next", "Play next", G::ListEnd, false, true, move |s, _| {
+        .item(mi("ctx-next", "Play next", G::ListEnd, false, true, move |s, _| {
             close(s);
             queue_media(i2.clone(), kind, true, format!("\"{}\" will play next", clip(&l2, 28)), "Failed to play next");
         }))
-        .child(mi("ctx-queue", "Add to play queue", G::ListPlus, false, true, move |s, _| {
+        .item(mi("ctx-queue", "Add to play queue", G::ListPlus, false, true, move |s, _| {
             close(s);
             queue_media(i3.clone(), kind, false, format!("Added \"{}\" to queue", clip(&l3, 28)), "Failed to add to queue");
         }))
-        .child(sep());
+        .separator();
     // (a spinner in place of its icon while the item's tracks are fetched for it)
     let busy = fetching_ids();
-    m = m.child(mi_sub("ctx-add", "Add to playlist", if busy { G::Loader } else { G::List }, matches!(c.sub, Some(Sub::AddToPlaylist { .. })), Which::Add).busy(busy));
+    m = m.item(mi_sub("ctx-add", "Add to playlist", if busy { G::Loader } else { G::List }, add_entries, add_open, 300.0, Which::Add));
     if kind == Media::Playlist {
-        m = m.child(mi_sub("ctx-move", "Move to folder", G::FolderInput, matches!(c.sub, Some(Sub::MoveToFolder { .. })), Which::Move));
+        let (move_entries, move_open) = match &c.sub {
+            Some(Sub::MoveToFolder { uuid, label, all, query }) => (crate::library::move_submenu_entries(s, uuid, label, *all, query), true),
+            _ => (Vec::new(), false),
+        };
+        m = m.item(mi_sub("ctx-move", "Move to folder", G::FolderInput, move_entries, move_open, 300.0, Which::Move));
     }
     let fav_kind = match kind {
         Media::Album => Fav::Album,
@@ -1023,7 +1093,7 @@ fn media_menu(item: &Value, kind: Media, c: &Ctx) -> El {
         (_, true) => ("Remove from my library", G::HeartFilled),
     };
     let (id5, l5) = (id.clone(), label.clone());
-    m = m.child(sep()).child(mi("ctx-library", lab, g, on, true, move |s, _| {
+    m = m.separator().item(mi("ctx-library", lab, g, on, true, move |s, _| {
         toggle_fav(fav_kind, id5.clone(), l5.clone(), Say::Library);
         close(s);
     }));
@@ -1034,12 +1104,12 @@ fn media_menu(item: &Value, kind: Media, c: &Ctx) -> El {
         Media::Mix => "mix",
     };
     let url = share_url(path, &id);
-    m = m.child(sep()).child(mi("ctx-share", "Share", G::Link, false, true, move |s, tx| {
+    m = m.separator().item(mi("ctx-share", "Share", G::Link, false, true, move |s, tx| {
         share(tx, url.clone());
         close(s);
     }));
     if kind == Media::Playlist && own_playlist(item) {
-        m = m.child(sep()).child(mi_danger("ctx-delete", "Delete playlist", |s, _| {
+        m = m.separator().item(mi_danger("ctx-delete", "Delete playlist", |s, _| {
             if let Some(c) = &mut s.nav.ctx {
                 c.confirm_delete = true;
             }
@@ -1087,8 +1157,10 @@ pub fn apply_pending(s: &mut App) {
 }
 
 fn open_add(s: &mut App, ids: Vec<u64>) {
-    if let Some(c) = &mut s.nav.ctx {
-        c.sub = Some(Sub::AddToPlaylist { ids, all: false, query: TextEdit::new(""), anchor: "ctx-add".into(), below: false });
+    if let Some(c) = &mut s.nav.ctx
+        && !matches!(c.sub, Some(Sub::AddToPlaylist { .. }))
+    {
+        c.sub = Some(Sub::AddToPlaylist { ids, all: false, query: TextEdit::new("") });
     }
     data::want(Key::AllPlaylists);
 }
@@ -1203,24 +1275,27 @@ fn push_recent_playlist(uuid: &str) {
     save_recent(&r);
 }
 
-fn track_sub(s: &App, c: &Ctx) -> Option<El> {
-    let sub = match c.sub.as_ref()? {
-        Sub::AddToPlaylist { ids, all, query, anchor, below } => add_menu(ids, *all, query, anchor, *below),
-        Sub::MoveToFolder { uuid, label, all, query } => crate::library::move_menu(s, uuid, label, *all, query, "ctx-move"),
-        Sub::Artists => match &c.target {
-            Target::Track { track, .. } => artists_menu(&menu_artists(data::data(track), &s.nav.page)),
-            Target::Media { .. } => return None,
-        },
-    };
-    // reaching the submenu keeps it open
-    Some(sub.on_hover_change(|s: &mut App, inside, _| {
-        if inside && let Some(c) = &mut s.nav.ctx && matches!(c.intent, Some(Intent::Close(_))) {
-            c.intent = None;
+/// Open or close the menu's submenu `which`, driven by `rune_kit::Menu`'s WAI-ARIA hover-intent
+/// and keyboard navigation (`AimMoveIntent`, Right/Enter/Space to open, Left/Escape to close).
+fn set_sub(s: &mut App, which: Which, open: bool) {
+    if !open {
+        if let Some(c) = &mut s.nav.ctx {
+            let matches_current = matches!(
+                (&c.sub, which),
+                (Some(Sub::AddToPlaylist { .. }), Which::Add)
+                    | (Some(Sub::MoveToFolder { .. }), Which::Move)
+                    | (Some(Sub::Artists), Which::Artist)
+            );
+            if matches_current {
+                c.sub = None;
+            }
         }
-    }))
+        return;
+    }
+    open_sub(s, which);
 }
 
-/// Open the menu's submenu `which` for its target (a click, or hover intent).
+/// Open the menu's submenu `which` for its target (click, keyboard, or `Menu` hover-intent).
 fn open_sub(s: &mut App, which: Which) {
     let Some(c) = &mut s.nav.ctx else { return };
     match (which, c.target.clone()) {
@@ -1260,113 +1335,119 @@ fn open_sub(s: &mut App, which: Which) {
             });
         }
         (Which::Move, Target::Media { item, kind: Media::Playlist }) => {
-            c.sub = Some(Sub::MoveToFolder { uuid: data::data(&item)["uuid"].as_str().unwrap_or("").to_string(), label: data::name(&item), all: false, query: TextEdit::new("") });
+            if !matches!(c.sub, Some(Sub::MoveToFolder { .. })) {
+                c.sub = Some(Sub::MoveToFolder { uuid: data::data(&item)["uuid"].as_str().unwrap_or("").to_string(), label: data::name(&item), all: false, query: TextEdit::new("") });
+            }
         }
         (Which::Artist, Target::Track { .. }) => c.sub = Some(Sub::Artists),
         _ => {}
     }
 }
 
-/// Act on hover intent that's due; how soon the next is (for the poll's wake).
-pub fn tick_hover(s: &mut App) -> Option<Duration> {
-    let c = s.nav.ctx.as_mut()?;
-    let now = Instant::now();
-    match c.intent? {
-        Intent::Open(which, at) if at <= now => {
-            c.intent = None;
-            open_sub(s, which);
-            bump();
-            None
-        }
-        Intent::Close(at) if at <= now => {
-            c.intent = None;
-            c.sub = None;
-            bump();
-            None
-        }
-        Intent::Open(_, at) | Intent::Close(at) => Some(at - now),
-    }
+/// Backwards-compatible stub: `rune_kit::Menu` handles submenu hover-intent natively via
+/// `AimMoveIntent` safe triangles without polling timers.
+pub fn tick_hover(_s: &mut App) -> Option<Duration> {
+    None
 }
 
 fn playlists() -> Vec<Value> {
     data::peek(&Key::AllPlaylists).map(|v| v["items"].as_array().cloned().unwrap_or_default()).unwrap_or_default()
 }
 
-fn add_menu(ids: &[u64], all: bool, query: &TextEdit, anchor: &str, below: bool) -> El {
+fn add_submenu_entries(ids: &[u64], all: bool, query: &TextEdit) -> Vec<MenuEntry> {
     let ids = ids.to_vec();
-    let m = panel("ctx-sub", 320.0);
-    let mut m = if below { m.anchored(anchor.to_string(), Side::Bottom, rune::Align::End, 6.0) } else { m.anchored(anchor.to_string(), Side::Right, rune::Align::Start, 6.0) };
     let pls = playlists();
-    let row_for = |i: usize, p: &Value, detailed: bool| -> El {
+    let mut entries = Vec::new();
+    let entry_for = |i: usize, p: &Value, detailed: bool| -> MenuEntry {
         let d = data::data(p);
         let uuid = d["uuid"].as_str().unwrap_or("").to_string();
         let title = d["title"].as_str().unwrap_or("").to_string();
         // AddToPlaylistMenu: playlistCountLabel when the playlist says, else "Playlist"
         let count = if d["numberOfTracks"].is_null() && d["numberOfVideos"].is_null() { "Playlist".to_string() } else { crate::library::count_label(d) };
         let (u, l, ids) = (uuid.clone(), title.clone(), ids.clone());
-        let mut r = theme::focusable_row(row().key(format!("atp-{i}")).role("button").label(title.as_str())).w_full().radius(MENU_ROW_R).px(14.0).h(if detailed { 56.0 } else { 38.0 }).gap(10.0).items_center()
-            .hover(white(0.06)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
+        let mut item = MenuItem::new(title)
+            .key(format!("atp-{i}"))
+            .on_select(move |s: &mut App| {
                 close(s);
                 add_to_playlist(u.clone(), l.clone(), ids.clone(), None);
             });
         if detailed {
-            r = r.child(crate::ui::with_image(crate::ui::tile(crate::ui::hue(Some(i as u64 + 20)), 40.0, i as u64 + 20, 6.0), crate::art::item_url(p, 40.0), 40.0, 6.0))
-                .child(col().grow(1.0).min_w(0.0).a11y_hidden()
-                    .child(text(title.clone()).font(t(14.0, 500.0)).color(white(0.9)).truncate())
-                    .child(text(count).font(t(12.0, 400.0)).color(white(0.5))));
+            item = item
+                .description(count)
+                .lead(crate::ui::with_image(crate::ui::tile(crate::ui::hue(Some(i as u64 + 20)), 32.0, i as u64 + 20, 6.0), crate::art::item_url(p, 32.0), 32.0, 6.0));
         } else {
-            r = r.child(text(title.clone()).font(t(14.0, 500.0)).color(white(0.85)).truncate().grow(1.0).min_w(0.0).a11y_hidden());
+            item = item.icon(crate::glyph::lucide(G::Plus));
         }
-        r.child(glyph(G::Plus, 18.0, white(0.55)))
+        MenuEntry::item(item)
     };
     if !all {
         let ids_c = ids.clone();
-        m = m.child(theme::focusable_row(row().key("atp-create").role("button").label("Create new playlist")).w_full().radius(MENU_ROW_R).px(14.0).h(48.0).gap(12.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut App| {
+        entries.push(MenuEntry::item(
+            MenuItem::new("Create new playlist")
+                .key("atp-create")
+                .icon(crate::glyph::lucide(G::Plus))
+                .on_select(move |s: &mut App| {
                     close(s);
                     s.nav.create = Some(Create::new(ids_c.clone()));
-                })
-                .child(el().size(32.0, 32.0).radius(16.0).fill(white(0.08)).items_center().justify_center().child(glyph(G::Plus, 18.0, white(0.85))))
-                .child(text("Create new playlist").font(t(15.0, 500.0)).color(white(0.92)).a11y_hidden()))
-            .child(theme::focusable_row(row().key("atp-all").role("button").label("Show all playlists")).w_full().radius(MENU_ROW_R).px(14.0).h(36.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut App| if let Some(Ctx { sub: Some(Sub::AddToPlaylist { all, .. }), .. }) = &mut s.nav.ctx { *all = true })
-                .child(text("Show all playlists").font(t(13.0, 500.0)).color(white(0.55)).a11y_hidden()))
-            .child(text("RECENT").font(t(11.0, 700.0)).color(white(0.45)).px(14.0).py(6.0));
+                }),
+        ));
+        entries.push(MenuEntry::item(
+            MenuItem::new("Show all playlists")
+                .key("atp-all")
+                .close_on_select(false)
+                .on_select(|s: &mut App| {
+                    if let Some(Ctx { sub: Some(Sub::AddToPlaylist { all, .. }), .. }) = &mut s.nav.ctx {
+                        *all = true;
+                    }
+                }),
+        ));
+        entries.push(MenuEntry::Label("RECENT".into()));
         let recent = RECENT.lock().unwrap().clone();
         let mut shown: Vec<&Value> = recent.iter().filter_map(|u| pls.iter().find(|p| data::data(p)["uuid"].as_str() == Some(u.as_str()))).collect();
         if shown.is_empty() {
             shown = pls.iter().take(8).collect();
         }
         if pls.is_empty() && data::peek(&Key::AllPlaylists).is_none() {
-            m = m.busy(true).child(row().px(14.0).h(36.0).items_center().child(glyph(G::Loader, 16.0, white(0.5))));
+            entries.push(MenuEntry::Custom(
+                row().px(12.0).h(36.0).items_center().busy(true).child(glyph(G::Loader, 16.0, white(0.5))),
+            ));
         }
         for (i, p) in shown.into_iter().take(8).enumerate() {
-            m = m.child(row_for(i, p, false));
+            entries.push(entry_for(i, p, false));
         }
     } else {
         let q = query.text.clone();
-        m = m.child(theme::focusable_row(row().key("atp-back").role("button").label("← Back")).radius(MENU_ROW_R).px(14.0).h(32.0).items_center().hover(white(0.06)).cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut App| if let Some(Ctx { sub: Some(Sub::AddToPlaylist { all, .. }), .. }) = &mut s.nav.ctx { *all = false })
-                .child(text("← Back").font(t(13.0, 500.0)).color(white(0.6)).a11y_hidden()))
-            .child(row().mx(12.0).my(4.0).h(34.0).px(10.0).gap(8.0).radius(8.0).items_center().fill(white(0.06))
+        entries.push(MenuEntry::item(
+            MenuItem::new("← Back")
+                .key("atp-back")
+                .close_on_select(false)
+                .on_select(|s: &mut App| {
+                    if let Some(Ctx { sub: Some(Sub::AddToPlaylist { all, .. }), .. }) = &mut s.nav.ctx {
+                        *all = false;
+                    }
+                }),
+        ));
+        entries.push(MenuEntry::Custom(
+            row().mx(8.0).my(4.0).h(34.0).px(10.0).gap(8.0).radius(8.0).items_center().fill(white(0.06))
                 .child(glyph(G::Search, 14.0, white(0.5)))
                 .child(text_input(query, t(13.0, 500.0).lh(18.0)).key("atp-find").label("Find a playlist").single_line().grow(1.0).color(white(0.92)).placeholder("Find a playlist", white(0.4))
                     .on_edit(|s: &mut App| match &mut s.nav.ctx {
                         Some(Ctx { sub: Some(Sub::AddToPlaylist { query, .. }), .. }) => query,
                         _ => unreachable!("the find field only shows with its submenu"),
-                    })));
+                    })),
+        ));
         let hits: Vec<&Value> = pls.iter().filter(|p| data::matches(&data::name(p), &q)).collect();
         if hits.is_empty() {
-            m = m.child(ui::empty(if pls.is_empty() { "No playlists yet" } else { "No playlists found" }).px(14.0).py(10.0));
+            entries.push(MenuEntry::Custom(
+                ui::empty(if pls.is_empty() { "No playlists yet" } else { "No playlists found" }).px(12.0).py(8.0),
+            ));
+        } else {
+            for (i, p) in hits.into_iter().enumerate() {
+                entries.push(entry_for(100 + i, p, true));
+            }
         }
-        let mut list = col().w_full().max_h(320.0).scroll(rune::ScrollSpec { stick_bottom: false });
-        for (i, p) in hits.into_iter().enumerate() {
-            list = list.child(row_for(100 + i, p, true));
-        }
-        m = m.child(list);
     }
-    m
+    entries
 }
 
 /// Ids requested but not added, keeping repeats: one removal per added id
@@ -1523,9 +1604,8 @@ fn create_modal(cr: &Create) -> El {
                 .on_edit(|s: &mut App| &mut s.nav.create.as_mut().expect("the field shows with its dialog").title)))
         .child(col().gap(4.0)
             .child(row().h(88.0).px(12.0).py(10.0).radius(10.0).fill(white(0.06))
-                .child(text_input(&cr.desc, t(13.0, 400.0).lh(18.0)).key("cp-desc").label("Write a description").described_by("cp-desc-count").grow(1.0).color(white(0.9)).placeholder("Write a description", white(0.4))
-                    .on_edit(|s: &mut App| &mut s.nav.create.as_mut().expect("the field shows with its dialog").desc)
-                    .on_input_change(|s: &mut App, _| if let Some(c) = &mut s.nav.create { cap_desc(&mut c.desc) })))
+                .child(text_input(&cr.desc, t(13.0, 400.0).lh(18.0)).key("cp-desc").label("Write a description").described_by("cp-desc-count").max_len(DESC_MAX).grow(1.0).color(white(0.9)).placeholder("Write a description", white(0.4))
+                    .on_edit(|s: &mut App| &mut s.nav.create.as_mut().expect("the field shows with its dialog").desc)))
             .child(text(format!("{}/{DESC_MAX} characters", cr.desc.text.chars().count().min(DESC_MAX))).key("cp-desc-count").font(t(11.0, 400.0)).color(white(0.45))))
         .child(crate::coll::error_line(&cr.error))
         .child(theme::focusable(row().key("cp-public").role("switch").label("Make it public")).described_by("cp-public-note").checked(cr.public).gap(10.0).items_center().cursor(rune::Cursor::Pointer)
@@ -1597,17 +1677,8 @@ pub fn settle_create(s: &mut App) {
     }
 }
 
-/// CreatePlaylistModal's description limit: an edit past it is refused.
+/// CreatePlaylistModal's description limit, enforced natively by `El::max_len`.
 const DESC_MAX: usize = 500;
-
-/// The description as an edit left it, held to [`DESC_MAX`] characters (the caret at the end).
-fn cap_desc(e: &mut TextEdit) {
-    if e.text.chars().count() > DESC_MAX {
-        let focused = e.focused;
-        *e = TextEdit::new(&e.text.chars().take(DESC_MAX).collect::<String>());
-        e.focused = focused;
-    }
-}
 
 pub fn json_of_track(id: u64, title: &str, artist: &str) -> Value {
     json!({"id": id, "title": title, "artist": {"name": artist}})
@@ -1666,5 +1737,66 @@ mod add_to_playlist_tests {
         assert_eq!(label(json!({"numberOfTracks": 12, "numberOfVideos": 3})), "3 Videos · 12 Tracks");
         assert_eq!(label(json!({"numberOfTracks": 0, "numberOfVideos": 1})), "1 Video");
         assert_eq!(label(json!({"numberOfTracks": 0})), "0 Tracks");
+    }
+
+    #[test]
+    fn toast_store_pauses_on_hover_focus_and_hidden_page() {
+        let mut store = ToastStore::default();
+        let data = ToastData { msg: "Saved".into(), kind: Kind::Success, action: None };
+        store.stack.step(ToastEvent::Shown { key: "k1".into(), options: data, secs: Some(3.0), now: 0.0 });
+        assert_eq!(store.stack.entries().len(), 1);
+        assert_eq!(store.stack.next_due(), Some(3.0));
+
+        // Hovering pauses the countdown; unhovering resumes with remaining time.
+        store.hovered = true;
+        assert_eq!(store.sync_pause(1.0), None);
+        assert_eq!(store.stack.next_due(), None);
+        store.stack.step(ToastEvent::Tick { now: 10.0 });
+        assert_eq!(store.stack.entries().len(), 1, "does not expire while hovered");
+
+        // Focus-within keeps it paused even after pointer leaves.
+        store.focused = true;
+        store.hovered = false;
+        assert_eq!(store.sync_pause(10.0), None);
+        assert_eq!(store.stack.next_due(), None);
+
+        store.focused = false;
+        let next = store.sync_pause(10.0).expect("resumes timer");
+        assert!((next.as_secs_f64() - 2.0).abs() < 1e-6);
+
+        // Hiding the window pauses; showing resumes with remaining time.
+        store.stack.step(ToastEvent::Page { page: ToastPage::Hidden, now: 11.0 });
+        assert_eq!(store.stack.next_due(), None);
+        store.stack.step(ToastEvent::Page { page: ToastPage::Shown, now: 20.0 });
+        assert!((store.stack.next_due().unwrap() - 21.0).abs() < 1e-6);
+
+        // Expires once clock reaches due time, clearing any stale hover/focus flags.
+        store.hovered = true;
+        store.focused = true;
+        let (closed, next) = store.tick(21.0);
+        assert!(closed);
+        assert_eq!(next, None);
+        assert!(store.stack.entries().is_empty());
+        assert!(!store.hovered && !store.focused, "tick-to-empty resets hover/focus flags");
+
+        // Dismissing 1 of 2 toasts while hovered keeps the remaining toast paused.
+        let d1 = ToastData { msg: "First".into(), kind: Kind::Info, action: None };
+        let d2 = ToastData { msg: "Second".into(), kind: Kind::Success, action: None };
+        store.stack.step(ToastEvent::Shown { key: "a".into(), options: d1, secs: Some(3.0), now: 30.0 });
+        store.stack.step(ToastEvent::Shown { key: "b".into(), options: d2, secs: Some(3.0), now: 30.0 });
+        let second_id = store.stack.entries()[1].id;
+        store.hovered = true;
+        assert_eq!(store.sync_pause(31.0), None);
+        store.dismiss(second_id, 31.5);
+        assert_eq!(store.stack.entries().len(), 1);
+        assert_eq!(store.stack.next_due(), None, "remaining toast stays paused while hovered");
+        let (closed, _) = store.tick(50.0);
+        assert!(!closed);
+        assert_eq!(store.stack.entries().len(), 1);
+
+        // Unhovering resumes the remaining toast with its remaining ~2.0s.
+        store.hovered = false;
+        let next = store.sync_pause(50.0).expect("resumes remaining toast");
+        assert!((next.as_secs_f64() - 2.0).abs() < 1e-6);
     }
 }
