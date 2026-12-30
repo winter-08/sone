@@ -4,6 +4,7 @@
 //! view (views::track_list) and keeps one copy of the items (paged.rs).
 
 use rune::{El, col, row, text, text_input};
+use rune_kit::SegmentedControl;
 use serde_json::{Value, json};
 
 use crate::App;
@@ -58,13 +59,22 @@ pub fn page(s: &App, v: &View) -> El {
         .key("loved-filter").label("Filter on title, artist or album").single_line().w(320.0)
         .color(white(0.95)).caret(white(0.95), white(0.25)).placeholder("Filter on title, artist or album", white(0.4))
         .on_edit(|s: &mut App| &mut s.nav.filter);
-    let tab = |key: &str, label: &str, on: bool, to_videos: bool| {
-        theme::focusable(row().key(key.to_string()).role("button").label(label)).focus_selected(on).h(30.0).px(14.0).radius(15.0).items_center()
-            .fill(if on { white(0.9) } else { white(0.08) }).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| if s.nav.coll.ui.loved_videos != to_videos { s.nav.coll.ui.loved_videos = to_videos })
-            .child(text(label.to_string()).font(t(12.0, 600.0)).color(if on { theme::ink() } else { white(0.9) }).a11y_hidden())
-    };
-    let tabs = row().gap(6.0).focus_group().child(tab("loved-tab-tracks", "Tracks", !videos, false)).child(tab("loved-tab-videos", "Videos", videos, true));
+    let kit = theme::current_kit();
+    let tabs = SegmentedControl::new(&["Tracks", "Videos"], Some(usize::from(videos)))
+        .key("loved-tabs")
+        .segment_key(0, "loved-tab-tracks")
+        .segment_key(1, "loved-tab-videos")
+        .label("Loved media type")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .on_pick(|s: &mut App, idx, _| {
+            let to_videos = idx == 1;
+            if s.nav.coll.ui.loved_videos != to_videos {
+                s.nav.coll.ui.loved_videos = to_videos;
+            }
+        })
+        .build(&kit);
     let mut c = col().w_full().gap(16.0)
         .child(head)
         .child(row().h(40.0).px(12.0).radius(10.0).items_center().fill(white(0.06)).child(filter))

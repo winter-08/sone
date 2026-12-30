@@ -14,6 +14,7 @@ use crate::theme;
 use crate::ui::{self, caps, t, white};
 use crate::views::{heading, open_url};
 use rune::{El, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune_kit::{ColorPicker, Hsv, NumberField, NumberFieldState, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch};
 use serde_json::Value;
 use sone_core::host::Manager;
 use std::sync::Mutex;
@@ -128,7 +129,7 @@ pub struct Form {
     // Network
     proxy: sone_core::ProxySettings,
     proxy_host: TextEdit,
-    proxy_port: TextEdit,
+    proxy_port: NumberFieldState,
     proxy_user: TextEdit,
     proxy_pass: TextEdit,
     proxy_due: Option<Instant>,
@@ -169,8 +170,8 @@ pub struct Form {
     th_accent: TextEdit,
     th_bg: TextEdit,
     pick: Option<Pick>,
-    /// The picker's colour as hue, saturation, value (kept while dragging, as React's hsv).
-    hsv: (f32, f32, f32),
+    /// The picker's colour in HSV (kept while dragging so grays/blacks keep hue & saturation).
+    hsv: Hsv,
     /// theme.json's debounced write while a colour is being picked.
     theme_due: Option<Instant>,
 }
@@ -225,7 +226,7 @@ pub fn load_setting_fields(s: &mut App) {
     f.librefm = Auth::default();
     f.proxy = saved.proxy.clone();
     f.proxy_host = TextEdit::new(&saved.proxy.host);
-    f.proxy_port = TextEdit::new(&if saved.proxy.port > 0 { saved.proxy.port.to_string() } else { String::new() });
+    f.proxy_port = NumberFieldState::new((saved.proxy.port > 0).then_some(f64::from(saved.proxy.port)));
     f.proxy_user = TextEdit::new(saved.proxy.username.as_deref().unwrap_or(""));
     f.proxy_pass = TextEdit::new(saved.proxy.password.as_deref().unwrap_or(""));
     f.proxy_due = None;
@@ -476,7 +477,7 @@ pub fn device_picker(s: &App) -> Option<El> {
         let mut items = col().w_full().padding(4.0).gap(1.0).radius(8.0).fill(white(0.04)).max_h(160.0).scroll(rune::ScrollSpec { stick_bottom: false });
         for (i, (id, label)) in list.into_iter().enumerate() {
             let on = Some(&id) == chosen.as_ref();
-            items = items.child(theme::focusable_row(row().key(format!("am-device-{i}")).role("button").label(label.clone())).w_full().h(28.0).px(8.0).radius(6.0).items_center()
+            items = items.child(theme::focusable_row(row().key(format!("am-device-{i}")).role("button").label(label.clone())).a11y_selected(on).w_full().h(28.0).px(8.0).radius(6.0).items_center()
                 .fill(if on { theme::accent().alpha(0.1) } else { white(0.0) }).hover(white(0.07)).cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut App| {
                     s.nav.set.device_open = false;
@@ -533,34 +534,33 @@ fn row_text(title: &str, subtitle: &str) -> El {
     c
 }
 
-/// A switch row: the whole row is the switch, named by its title and described by its
-/// explanation. `disabled` greys it out and says why on hover.
+/// A switch row: title and explanation on the left, kit-themed `Switch` on the right.
+/// `disabled` dims the text, disables the switch, and explains why on hover.
 fn switch_row(key: &str, title: &str, subtitle: &str, on: bool, disabled: Option<&str>, press: impl Fn(&mut App) + 'static) -> El {
-    let mut r = row().key(key.to_string()).role("switch").label(title).checked(on).w_full().px(16.0).py(12.0).gap(14.0).items_center()
-        .child(row_text(title, subtitle))
-        .child(ui::switch_mark(on));
+    let kit = theme::current_kit();
+    let mut sw = Switch::new(on)
+        .key(key)
+        .label(title)
+        .hide_label()
+        .disabled(disabled.is_some())
+        .on_toggle(press)
+        .build(&kit);
     if !subtitle.is_empty() {
-        r = r.description(subtitle);
+        sw = sw.description(subtitle);
     }
+    let text_col = row_text(title, subtitle);
+    let r = row().w_full().px(16.0).py(12.0).gap(14.0).items_center()
+        .child(if disabled.is_some() { text_col.opacity(0.45) } else { text_col })
+        .child(sw);
     match disabled {
-        Some(why) => r.disabled(true).opacity(0.45).help(why),
-        None => theme::focusable_row(r).hover(white(0.03)).cursor(rune::Cursor::Pointer).on_press(press),
+        Some(why) => r.help(why),
+        None => r,
     }
 }
 
 /// A row with a title, explanation and any control on its right (SettingRow with children).
 fn setting_row(title: &str, subtitle: &str, control: El) -> El {
     row().w_full().px(16.0).py(12.0).gap(14.0).items_center().child(row_text(title, subtitle)).child(control)
-}
-
-/// One option of a settings choice, the chosen one marked with a filled radio. (Its accessible
-/// state isn't set: `checked` would make AT-SPI report this button as a toggle button.)
-fn choice(key: &str, label: &str, selected: bool, on: impl Fn(&mut App) + 'static) -> El {
-    theme::focusable_row(row().key(key.to_string()).role("button").label(label)).focus_selected(selected).w_full().h(48.0).px(14.0).gap(12.0).radius(10.0).items_center()
-        .fill(if selected { white(0.12) } else { white(0.05) }).hover(white(0.1)).cursor(rune::Cursor::Pointer)
-        .on_press(on)
-        .child(ui::radio_mark(selected))
-        .child(text(label.to_string()).font(t(13.0, 500.0)).color(white(0.9)).a11y_hidden())
 }
 
 /// A text field bound to one of the form's edits; `changed` runs on every edit.
@@ -578,12 +578,14 @@ fn field(edit: &TextEdit, key: &str, label: &str, placeholder: &str, w: Option<f
 
 /// A small outlined button (the React tabs' secondary `border rounded-md` buttons).
 fn small_button(key: &str, label: &str, enabled: bool) -> El {
-    let b = row().key(key.to_string()).role("button").label(label).h(30.0).px(12.0).radius(8.0).items_center().border(1.0, white(0.12))
+    let b = theme::focusable(row().key(key.to_string()).role("button").label(label))
+        .h(30.0).px(12.0).radius(8.0).items_center().border(1.0, white(0.12))
         .child(text(label.to_string()).font(t(12.0, 600.0)).color(white(if enabled { 0.85 } else { 0.4 })).a11y_hidden());
-    // Not marked disabled: its handler checks instead. A control whose disabled state comes and
-    // goes with typing kept its first accessible actions in testing, so it couldn't be pressed.
-    let b = theme::focusable(b).cursor(rune::Cursor::Pointer);
-    if enabled { b.hover(white(0.06)) } else { b.opacity(0.5) }
+    if enabled {
+        b.hover(white(0.06)).cursor(rune::Cursor::Pointer)
+    } else {
+        b.opacity(0.5).aria_disabled(true).aria_disabled_pressable(true)
+    }
 }
 
 /// A copy button that says "Copied" for 1.5 s after a press (the React copy flags).
@@ -628,7 +630,7 @@ fn mono(s: &str) -> El {
 pub fn settings_page(s: &App) -> El {
     let tab = |key: &str, label: &str, which: SettingsTab| {
         let on = s.nav.settings_tab == which;
-        theme::focusable_row(row().key(key.to_string()).role("button").label(label)).focus_selected(on).h(34.0).px(12.0).radius(10.0).items_center().w_full()
+        theme::focusable_row(row().key(key.to_string()).role("button").label(label)).focus_selected(on).a11y_selected(on).h(34.0).px(12.0).radius(10.0).items_center().w_full()
             .fill(if on { white(0.1) } else { white(0.0) }).hover(white(0.06)).cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut App| s.nav.settings_tab = which)
             .child(text(label.to_string()).font(t(13.0, 600.0)).color(if on { theme::accent() } else { white(0.85) }).a11y_hidden())
@@ -665,8 +667,13 @@ pub fn settings_page(s: &App) -> El {
 // ------------------------------------------------------------------ Playback
 
 fn playback_tab(s: &App) -> El {
+    let kit = theme::current_kit();
     let quality = controller::max_quality();
-    let q = |key: &str, label: &str, tier: &'static str| choice(key, label, quality == tier, move |_: &mut App| controller::send(Cmd::SetMaxQuality(tier.to_string())));
+    let q = |key: &str, label: &str, tier: &'static str| {
+        RadioItem::new(label, quality == tier)
+            .key(key)
+            .on_select(move |_: &mut App| controller::send(Cmd::SetMaxQuality(tier.to_string())))
+    };
     let v = &*s.ctl;
     let (bp, ex) = (v.bit_perfect, v.exclusive);
     let gapless_supported = utility::get_gapless_supported();
@@ -688,12 +695,19 @@ fn playback_tab(s: &App) -> El {
     };
     let autoplay = v.autoplay;
     let video_covers = crate::cover_video::enabled();
+    let quality_group = RadioGroup::new()
+        .key("q-group")
+        .label("Streaming quality")
+        .hide_label()
+        .surface(RadioSurface::Layer1)
+        .gap(10.0)
+        .item(q("q-hires", "HI-RES LOSSLESS FLAC · up to 24-bit / 192 kHz", "HI_RES_LOSSLESS"))
+        .item(q("q-lossless", "LOSSLESS FLAC · 16-bit / 44.1 kHz", "LOSSLESS"))
+        .item(q("q-high", "HIGH AAC · up to 320 kbps", "HIGH"))
+        .build(&kit);
     col().w_full().gap(10.0)
-        .child(col().key("q-group").role("group").labelled_by("q-caption").w_full().gap(8.0).focus_group()
-            .child(caps("Streaming quality", 0.5).key("q-caption"))
-            .child(q("q-hires", "HI-RES LOSSLESS FLAC · up to 24-bit / 192 kHz", "HI_RES_LOSSLESS"))
-            .child(q("q-lossless", "LOSSLESS FLAC · 16-bit / 44.1 kHz", "LOSSLESS"))
-            .child(q("q-high", "HIGH AAC · up to 320 kbps", "HIGH")))
+        .child(caps("Streaming quality", 0.5).key("q-caption"))
+        .child(col().w_full().padding(14.0).radius(14.0).fill(white(0.04)).border(1.0, white(0.06)).child(quality_group))
         .child(note("Caps the quality requested from Tidal. Playback steps down automatically when a track isn't available at this tier."))
         .child(section("Playback"))
         .child(card(vec![
@@ -740,15 +754,27 @@ fn content_cmd(which: Content, on: bool) -> Cmd {
 
 fn general_tab(s: &App) -> El {
     use crate::shell::TitleBarMode as TitleBar;
+    let kit = theme::current_kit();
     let mode = crate::shell::title_bar_mode();
     let tray = s.nav.set.minimize_to_tray;
-    let tb = |key: &str, label: &str, m: TitleBar| choice(key, label, mode == m, move |_: &mut App| crate::shell::set_title_bar_mode(m));
+    let tb = |key: &str, label: &str, m: TitleBar| {
+        RadioItem::new(label, mode == m)
+            .key(key)
+            .on_select(move |_: &mut App| crate::shell::set_title_bar_mode(m))
+    };
+    let title_bar_group = RadioGroup::new()
+        .key("tb-group")
+        .label("Title bar")
+        .hide_label()
+        .surface(RadioSurface::Layer1)
+        .gap(10.0)
+        .item(tb("tb-system", "System Native OS title bar and window controls.", TitleBar::System))
+        .item(tb("tb-custom", "Custom SONE's own in-app title bar, themed to match.", TitleBar::Custom))
+        .item(tb("tb-hidden", "Hidden Frameless — no title bar at all.", TitleBar::Hidden))
+        .build(&kit);
     col().w_full().gap(10.0)
-        .child(col().key("tb-group").role("group").labelled_by("tb-caption").w_full().gap(8.0).focus_group()
-            .child(caps("Title bar", 0.5).key("tb-caption"))
-            .child(tb("tb-system", "System Native OS title bar and window controls.", TitleBar::System))
-            .child(tb("tb-custom", "Custom SONE's own in-app title bar, themed to match.", TitleBar::Custom))
-            .child(tb("tb-hidden", "Hidden Frameless — no title bar at all.", TitleBar::Hidden)))
+        .child(caps("Title bar", 0.5).key("tb-caption"))
+        .child(col().w_full().padding(14.0).radius(14.0).fill(white(0.04)).border(1.0, white(0.06)).child(title_bar_group))
         .child(section("Window"))
         .child(card(vec![switch_row("gn-tray", "Close to tray", "Minimize to system tray instead of quitting", tray, None, move |s: &mut App| {
             s.nav.set.minimize_to_tray = !tray;
@@ -760,10 +786,14 @@ fn general_tab(s: &App) -> El {
 
 /// NetworkTab updateProxy: the edit lands at once, the save 500 ms later, and the banner goes
 /// back to "Not tested".
+fn proxy_port_value(state: &NumberFieldState) -> u16 {
+    state.as_i64().filter(|p| (1..=65535).contains(p)).map(|p| p as u16).unwrap_or(0)
+}
+
 fn proxy_changed(s: &mut App) {
     let f = &mut s.nav.set;
     f.proxy.host = f.proxy_host.text.clone();
-    f.proxy.port = f.proxy_port.text.trim().parse().unwrap_or(0);
+    f.proxy.port = proxy_port_value(&f.proxy_port);
     let user = f.proxy_user.text.clone();
     f.proxy.username = (!user.is_empty()).then_some(user);
     let pass = f.proxy_pass.text.clone();
@@ -799,17 +829,18 @@ fn network_tab(s: &App) -> El {
         c = c.child(banner);
     }
     if enabled {
-        let label = match p.proxy_type { sone_core::ProxyType::Http => "HTTP", sone_core::ProxyType::Socks5 => "SOCKS5" };
-        let socks = p.proxy_type == sone_core::ProxyType::Socks5;
-        let protocol = theme::focusable(row().key("px-protocol").role("button").label(label)).h(38.0).px(12.0).gap(6.0).radius(10.0).items_center()
-            .fill(theme::accent().alpha(0.1)).hover(theme::accent().alpha(0.16)).cursor(rune::Cursor::Pointer)
-            .help("Switch between HTTP and SOCKS5")
-            .on_press(move |s: &mut App| {
-                s.nav.set.proxy.proxy_type = if socks { sone_core::ProxyType::Http } else { sone_core::ProxyType::Socks5 };
+        let kit = theme::current_kit();
+        let proto_idx = match p.proxy_type { sone_core::ProxyType::Http => 0, sone_core::ProxyType::Socks5 => 1 };
+        let protocol = SegmentedControl::new(&["HTTP", "SOCKS5"], Some(proto_idx))
+            .key("px-protocol")
+            .label("Proxy protocol")
+            .fit()
+            .scrolls(false)
+            .on_pick(|s: &mut App, idx, _| {
+                s.nav.set.proxy.proxy_type = if idx == 1 { sone_core::ProxyType::Socks5 } else { sone_core::ProxyType::Http };
                 proxy_changed(s);
             })
-            .child(text(label.to_string()).font(t(11.5, 700.0)).color(theme::accent()).a11y_hidden())
-            .child(crate::glyph::glyph(G::ChevronDown, 11.0, theme::accent()));
+            .build(&kit);
         let testing = f.banner == Banner::Testing;
         let can_test = !testing && !p.host.is_empty() && p.port > 0;
         let test = small_button("px-test", if testing { "Testing…" } else { "Test connection" }, can_test);
@@ -832,19 +863,25 @@ fn network_tab(s: &App) -> El {
                     }
                 });
             });
+        let port_field = NumberField::new(&f.proxy_port)
+            .label("port")
+            .placeholder("port")
+            .integer()
+            .range(1.0..=65535.0)
+            .allow_empty(true)
+            .input_mode(rune::InputMode::Numeric)
+            .width(Some(90.0))
+            .height(38.0)
+            .on_edit(|s: &mut App| &mut s.nav.set.proxy_port)
+            .on_change(|s: &mut App, _| proxy_changed(s))
+            .build(&kit)
+            .key("px-port");
         c = c.child(caps("Proxy address", 0.45).pt(6.0))
             .child(row().w_full().gap(8.0).items_center()
                 .child(protocol)
                 .child(field(&f.proxy_host, "px-host", "host", "host", None, |s: &mut App| &mut s.nav.set.proxy_host, proxy_changed))
                 .child(text(":").font(t(13.0, 500.0)).color(white(0.4)))
-                .child(field(&f.proxy_port, "px-port", "port", "port", Some(90.0), |s: &mut App| &mut s.nav.set.proxy_port, |s: &mut App| {
-                    // type="number": digits only
-                    let digits: String = s.nav.set.proxy_port.text.chars().filter(char::is_ascii_digit).collect();
-                    if digits != s.nav.set.proxy_port.text {
-                        s.nav.set.proxy_port = TextEdit::new(&digits);
-                    }
-                    proxy_changed(s)
-                })))
+                .child(port_field))
             .child(caps("Authentication · optional", 0.45).pt(6.0))
             .child(row().w_full().gap(9.0)
                 .child(field(&f.proxy_user, "px-user", "Username", "Username", None, |s: &mut App| &mut s.nav.set.proxy_user, proxy_changed))
@@ -960,8 +997,9 @@ fn audioscrobbler_row(f: &Form, name: &'static str, display: &str) -> El {
             AuthStep::Authorized(_) | AuthStep::Submitting(_) => {
                 let busy = matches!(auth.step, AuthStep::Submitting(_));
                 let done = button::<App>(&key("authorized"), if busy { "Checking…" } else { "I've authorized" }, None, true);
+                let done = if busy { done.opacity(0.5).aria_disabled(true).aria_disabled_pressable(true) } else { done };
                 c = c.child(note("Authorize in the browser, then come back and click below."))
-                    .child(row().child(done.opacity(if busy { 0.5 } else { 1.0 }).on_press(move |s: &mut App| audioscrobbler_submit(s, name))));
+                    .child(row().child(done.on_press(move |s: &mut App| audioscrobbler_submit(s, name))));
             }
             _ => {}
         }
@@ -984,7 +1022,8 @@ fn listenbrainz_row(f: &Form) -> El {
     if !connected {
         let can = !f.lb_busy && !f.lb_token.text.trim().is_empty();
         let connect = button::<App>("lb-connect", if f.lb_busy { "Connecting…" } else { "Connect" }, None, true);
-        let connect = connect.opacity(if can { 1.0 } else { 0.5 }).on_press(|s: &mut App| {
+        let connect = if can { connect } else { connect.opacity(0.5).aria_disabled(true).aria_disabled_pressable(true) };
+        let connect = connect.on_press(|s: &mut App| {
                 let token = s.nav.set.lb_token.text.trim().to_string();
                 if s.nav.set.lb_busy || token.is_empty() {
                     return;
@@ -1367,35 +1406,6 @@ pub enum Pick {
     Bg,
 }
 
-/// hsvToHex.
-fn hsv_hex(h: f32, s: f32, v: f32) -> String {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h {
-        h if h < 60.0 => (c, x, 0.0),
-        h if h < 120.0 => (x, c, 0.0),
-        h if h < 180.0 => (0.0, c, x),
-        h if h < 240.0 => (0.0, x, c),
-        h if h < 300.0 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let to = |n: f32| ((n + m) * 255.0).round().clamp(0.0, 255.0) as u8;
-    format!("#{:02X}{:02X}{:02X}", to(r), to(g), to(b))
-}
-
-/// hexToHsv.
-fn hex_hsv(hex: &str) -> (f32, f32, f32) {
-    let [r, g, b] = theme::rgb(hex).unwrap_or([0.0; 3]);
-    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-    let d = mx - mn;
-    let mut h = 0.0;
-    if d > 0.0 {
-        h = if mx == r { ((g - b) / d).rem_euclid(6.0) } else if mx == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
-    }
-    (h, if mx > 0.0 { d / mx } else { 0.0 }, mx)
-}
-
 /// The theme's colour fields, from the theme in use.
 fn load_theme_fields(f: &mut Form) {
     let t = theme::current();
@@ -1418,39 +1428,33 @@ fn pick_preset(s: &mut App, t: theme::Theme) {
     load_theme_fields(&mut s.nav.set);
 }
 
-/// The colour picker (ColorPicker): a saturation/brightness square and a hue strip, dragged.
+/// The colour picker: `rune_kit::ColorPicker` (2D saturation/brightness square + hue strip).
 fn color_picker(f: &Form, which: Pick) -> El {
-    let (h, sat, val) = f.hsv;
-    let (w, sq_h) = (240.0, 150.0);
-    let hue_color = theme::color_of(&hsv_hex(h, 1.0, 1.0));
-    let knob = |x: f32, y: f32| el().absolute(x - 7.0, y - 7.0).size(14.0, 14.0).radius(7.0).border(2.0, rune::Color::WHITE).shadow(1.0, 3.0, theme::black(0.5));
-    let square = el().key("th-sv").role("slider").label("Saturation and brightness").size(w, sq_h).radius(8.0).fill(hue_color)
-        .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, rune::Color::WHITE), (1.0, rune::Color::WHITE.alpha(0.0))])
-        .gradient(rune::Color::BLACK.alpha(0.0), rune::Color::BLACK)
-        .cursor(rune::Cursor::Crosshair)
-        .on_drag(move |s: &mut App, d: &mut rune::Drag, _| {
+    let kit = theme::current_kit();
+    let label = match which { Pick::Accent => "Accent color", Pick::Bg => "Background color" };
+    let picker = ColorPicker::new(f.hsv)
+        .label(label)
+        .size(240.0, 150.0)
+        .on_change(move |s: &mut App, hsv, _| {
             let f = &mut s.nav.set;
-            let sat = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-            let val = 1.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0);
-            f.hsv = (f.hsv.0, sat, val);
-            let hex = hsv_hex(f.hsv.0, sat, val);
+            f.hsv = hsv;
+            let hex = hsv.hex().to_ascii_uppercase();
             set_field(f, which, &hex);
             custom_color(f, which, hex);
         })
-        .child(knob(sat * w, (1.0 - val) * sq_h));
-    let stops: Vec<(f32, rune::Color)> = (0..=6).map(|i| (i as f32 / 6.0, theme::color_of(&hsv_hex((i as f32 * 60.0).min(359.9), 1.0, 1.0)))).collect();
-    let strip = el().key("th-hue").role("slider").label("Hue").range_value(h as f64, 0.0, 360.0).size(w, 14.0).radius(7.0)
-        .linear_gradient(std::f32::consts::FRAC_PI_2, stops).cursor(rune::Cursor::Pointer)
-        .on_drag(move |s: &mut App, d: &mut rune::Drag, _| {
+        .on_commit(move |s: &mut App, hsv, _| {
             let f = &mut s.nav.set;
-            let h = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) * 359.9;
-            f.hsv = (h, f.hsv.1, f.hsv.2);
-            let hex = hsv_hex(h, f.hsv.1, f.hsv.2);
+            f.hsv = hsv;
+            let hex = hsv.hex().to_ascii_uppercase();
             set_field(f, which, &hex);
-            custom_color(f, which, hex);
+            let cur = theme::current();
+            let (accent, bg) = match which { Pick::Accent => (hex, cur.bg), Pick::Bg => (cur.accent, hex) };
+            f.theme_due = None;
+            theme::set(theme::Theme { name: "Custom".into(), accent, bg }, false);
+            theme::save_current();
         })
-        .child(knob(h / 360.0 * w, 7.0));
-    col().key("th-picker").gap(12.0).padding(12.0).radius(12.0).fill(white(0.05)).border(1.0, white(0.1)).child(square).child(strip)
+        .build(&kit);
+    col().key("th-picker").padding(12.0).radius(12.0).fill(white(0.05)).border(1.0, white(0.1)).child(picker)
 }
 
 fn set_field(f: &mut Form, which: Pick, hex: &str) {
@@ -1466,7 +1470,9 @@ fn hex_changed(s: &mut App, which: Pick) {
     let text = match which { Pick::Accent => f.th_accent.text.clone(), Pick::Bg => f.th_bg.text.clone() };
     let t = text.trim();
     if t.len() == 7 && let Some(hex) = theme::normalize_hex(t) {
-        f.hsv = hex_hsv(&hex);
+        if f.pick == Some(which) {
+            f.hsv = Hsv::from_hex(&hex).unwrap_or_default();
+        }
         custom_color(f, which, hex);
     }
 }
@@ -1510,7 +1516,7 @@ fn themes_tab(s: &App) -> El {
             let light = theme::is_light(&th.bg);
             let ac = theme::color_of(&th.accent);
             let name_color = if light { theme::black(0.85) } else { rune::Color::WHITE.alpha(0.92) };
-            let mut card = theme::focusable(col().key(format!("th-{i}")).role("button").label(th.name.clone())).grow(1.0).min_w(0.0).h(52.0).px(11.0).py(9.0).radius(10.0)
+            let mut card = theme::focusable(col().key(format!("th-{i}")).role("button").label(th.name.clone())).a11y_selected(on).grow(1.0).min_w(0.0).h(52.0).px(11.0).py(9.0).radius(10.0)
                 .justify_between().fill(theme::surface_of(&th.bg, 0.195)).border(if on { 1.5 } else { 1.0 }, if on { ac } else { white(0.08) }).cursor(rune::Cursor::Pointer)
                 .on_press({
                     let th = th.clone();
@@ -1536,7 +1542,7 @@ fn themes_tab(s: &App) -> El {
                     f.pick = None;
                 } else {
                     f.pick = Some(which);
-                    f.hsv = hex_hsv(&hex_owned);
+                    f.hsv = Hsv::from_hex(&hex_owned).unwrap_or_default();
                 }
             });
         let field = text_input(edit, ui::tnum(t(12.5, 500.0)).lh(17.0)).key(format!("{key}-hex")).label(format!("{label} hex")).single_line().w(112.0).color(white(0.92)).caret(white(0.95), white(0.25))
@@ -1625,5 +1631,24 @@ mod tests {
         insert_at_caret(&mut e, " {artist}");
         assert_eq!(e.text, "by {artist} on");
         assert_eq!((e.anchor, e.focus), (11, 11));
+    }
+
+    #[test]
+    fn proxy_port_number_field_bounds() {
+        assert_eq!(proxy_port_value(&NumberFieldState::empty()), 0);
+        assert_eq!(proxy_port_value(&NumberFieldState::new(Some(0.0))), 0);
+        assert_eq!(proxy_port_value(&NumberFieldState::new(Some(8080.0))), 8080);
+        assert_eq!(proxy_port_value(&NumberFieldState::new(Some(65535.0))), 65535);
+        assert_eq!(proxy_port_value(&NumberFieldState::new(Some(70000.0))), 0);
+    }
+
+    #[test]
+    fn kit_hsv_round_trips_preset_colors() {
+        for &(_, accent, bg) in &theme::PRESETS {
+            let a = Hsv::from_hex(accent).expect("valid preset accent");
+            assert_eq!(a.hex().to_ascii_uppercase(), accent);
+            let b = Hsv::from_hex(bg).expect("valid preset bg");
+            assert_eq!(b.hex().to_ascii_uppercase(), bg);
+        }
     }
 }

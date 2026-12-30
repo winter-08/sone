@@ -553,16 +553,9 @@ fn editor_dialog(s: &App) -> Option<El> {
     let editable = e.artist_id.is_some();
     let avatar = ui::with_image(el().size(64.0, 64.0).radius(32.0).fill(white(0.08)).clip_rounded(32.0), e.avatar.clone(), 64.0, 32.0);
     let bio_input = text_input(&e.bio, t(14.0, 500.0).lh(19.0)).key("pf-bio").label("Bio").w_full().min_h(80.0).color(white(0.95)).caret(white(0.95), white(0.25))
-        .placeholder("Bio", white(0.35)).on_edit(edit_field!(bio))
-        .on_input_change(|s: &mut App, _| {
-            // maxLength
-            if let Some(e) = &mut s.nav.set.profile_edit
-                && e.bio.text.chars().count() > BIO_MAX
-            {
-                let cut: String = e.bio.text.chars().take(BIO_MAX).collect();
-                e.bio = TextEdit::new(&cut);
-            }
-        });
+        .placeholder("Bio", white(0.35))
+        .max_len(BIO_MAX)
+        .on_edit_opt(|s: &mut App| s.nav.set.profile_edit.as_mut().map(|e| &mut e.bio));
     let remaining = BIO_MAX.saturating_sub(e.bio.text.chars().count());
     let link = |key: &str, label: &str, danger: bool| theme::focusable(row().key(key.to_string()).role("button").label(label)).cursor(rune::Cursor::Pointer)
         .child(text(label.to_string()).font(t(13.0, 500.0)).color(if danger { theme::danger() } else { theme::accent() }).a11y_hidden());
@@ -590,7 +583,9 @@ fn editor_dialog(s: &App) -> Option<El> {
             })
             .child(text("Social media").font(t(14.0, 500.0)).color(white(0.92)).a11y_hidden()).child(spacer())
             .child(crate::glyph::glyph(G::ChevronRight, 18.0, white(0.5))));
-    let save_btn = ui::pill("pf-save", if e.saving { "Saving…" } else { "Save" }, None, ui::Pill::Primary).opacity(if editable && !e.saving { 1.0 } else { 0.4 }).on_press(save);
+    let save_enabled = editable && !e.saving;
+    let save_btn = ui::pill("pf-save", if e.saving { "Saving…" } else { "Save" }, None, ui::Pill::Primary).on_press(save);
+    let save_btn = if save_enabled { save_btn } else { save_btn.opacity(0.4).aria_disabled(true).aria_disabled_pressable(true) };
     body = body.child(row().w_full().child(spacer()).child(save_btn));
     Some(ui::dialog_frame("profile-edit-layer", "profile-edit", "Edit profile", ("pf-close", "Close"), 460.0, None, Some(ui::dialog_title("Edit profile")), body, close))
 }

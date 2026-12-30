@@ -8,7 +8,8 @@ use crate::controller::{self, Cmd};
 use crate::glyph::G;
 use crate::theme;
 use crate::ui::{self, t, white};
-use rune::{El, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{El, SecretInput, SecretVisibility, TextEdit, Tx, col, el, row, secret_input, spacer, text, text_input};
+use rune_kit::SegmentedControl;
 use sone_core::host::Manager;
 use sone_core::AppState;
 use sone_core::commands::auth;
@@ -22,14 +23,12 @@ pub enum Method {
 }
 
 /// The advanced view's fields.
-#[derive(Default)]
 pub struct Custom {
     client_id: TextEdit,
-    client_secret: TextEdit,
-    show_secret: bool,
+    client_secret: SecretInput,
     method: Method,
-    curl: TextEdit,
-    response: TextEdit,
+    curl: SecretInput,
+    response: SecretInput,
     import_error: Option<String>,
     /// The token fields' masks as the user set them (None: masked once over 200 characters).
     curl_masked: Option<bool>,
@@ -37,6 +36,23 @@ pub struct Custom {
     help: bool,
     /// The error shown for this view (the simple view's goes away when switching here).
     dismissed: bool,
+}
+
+impl Default for Custom {
+    fn default() -> Self {
+        Self {
+            client_id: TextEdit::default(),
+            client_secret: SecretInput::empty(),
+            method: Method::default(),
+            curl: SecretInput::empty().multiline().with_visibility(SecretVisibility::Revealed),
+            response: SecretInput::empty().multiline().with_visibility(SecretVisibility::Revealed),
+            import_error: None,
+            curl_masked: None,
+            response_masked: None,
+            help: false,
+            dismissed: false,
+        }
+    }
 }
 
 impl Custom {
@@ -57,13 +73,18 @@ pub fn has_defaults() -> bool {
 pub fn open(s: &mut App) {
     let st = crate::host().state::<AppState>();
     let (id, secret) = auth::get_saved_credentials(st).unwrap_or_default();
-    s.nav.set.custom_login = Some(Custom { client_id: TextEdit::new(&id), client_secret: TextEdit::new(&secret), ..Default::default() });
+    s.nav.set.custom_login = Some(Custom { client_id: TextEdit::new(&id), client_secret: SecretInput::new(secret), ..Default::default() });
 }
 
 /// Whether a token field shows masked: as the user last set it, else once it holds more than
 /// 200 characters (Login.tsx's auto-mask of long pastes).
 fn mask_shown(explicit: Option<bool>, text: &str) -> bool {
     !text.is_empty() && explicit.unwrap_or(text.chars().count() > 200)
+}
+
+fn sync_token_mask(field: &mut SecretInput, explicit: Option<bool>) {
+    let masked = field.expose_secret(|s| mask_shown(explicit, s));
+    field.set_revealed(!masked);
 }
 
 /// isCredentialRelatedError: an error that says the client credentials are wrong.
@@ -92,18 +113,21 @@ fn small(s: &str, a: f32) -> El {
 }
 
 fn primary(key: &str, label: &str, enabled: bool) -> El {
-    // Dimmed rather than disabled: its handler checks (see settings::small_button).
-    ui::pill(key, label, None, ui::Pill::Primary).w_full().justify_center().opacity(if enabled { 1.0 } else { 0.4 })
+    let b = ui::pill(key, label, None, ui::Pill::Primary).w_full().justify_center();
+    if enabled { b } else { b.opacity(0.4).aria_disabled(true).aria_disabled_pressable(true) }
 }
 
 /// A field's Paste button (React pasteTo): the clipboard's text replaces the field's.
-fn paste(key: &str, get: fn(&mut App) -> &mut TextEdit) -> El {
+fn paste(key: &str, get: fn(&mut Custom) -> (&mut SecretInput, Option<bool>)) -> El {
     theme::focusable(row().key(key.to_string()).role("button").label("Paste")).h(24.0).px(8.0).radius(6.0).items_center().hover(white(0.08)).cursor(rune::Cursor::Pointer)
         .on_press(move |_: &mut App, tx: &mut Tx| {
             tx.read_clipboard(move |s: &mut App, c: &rune::ClipboardContent, _| {
-                let t = c.text().trim().to_string();
-                if !t.is_empty() && s.nav.set.custom_login.is_some() {
-                    *get(s) = TextEdit::new(&t);
+                let t = c.text().trim();
+                if !t.is_empty() && let Some(custom) = &mut s.nav.set.custom_login {
+                    let (field, explicit) = get(custom);
+                    field.replace_str(t);
+                    sync_token_mask(field, explicit);
+                    custom.import_error = None;
                 }
             });
         })
@@ -115,7 +139,7 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
     let Some(c) = s.nav.set.custom_login.as_ref() else { return el() };
     let defaults = has_defaults();
     let id = c.client_id.text.trim().to_string();
-    let has_secret = !c.client_secret.text.trim().is_empty();
+    let has_secret = c.client_secret.expose_secret(|s| !s.trim().is_empty());
     let import = c.method == Method::Import;
     let mut v = col().key("login-advanced").w_full().gap(14.0);
     if defaults {
@@ -134,21 +158,25 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
             .child(crate::glyph::glyph(G::Info, 14.0, theme::accent()))
             .child(text("What are Client ID and Client Secret?").font(t(13.0, 500.0)).color(theme::accent()).a11y_hidden())));
     // API credentials (greyed out for Token Import, which reads them from the paste).
-    let secret_input = {
-        let i = input(&c.client_secret, if c.show_secret { "login-secret-shown" } else { "login-secret" }, "Client Secret", if import { "Auto-extracted from cURL" } else { "Leave blank for Lossless (CD quality)" }, field_of!(client_secret));
-        if c.show_secret { i } else { i.secure() }
-    };
-    let show = c.show_secret;
+    let secret_field = secret_input(&c.client_secret, t(13.0, 500.0).lh(18.0))
+        .key("login-secret")
+        .label("Client Secret")
+        .grow(1.0)
+        .color(white(0.95))
+        .caret(white(0.95), white(0.25))
+        .placeholder(if import { "Auto-extracted from cURL" } else { "Leave blank for Lossless (CD quality)" }, white(0.35))
+        .on_secret_edit_opt(|s: &mut App| s.nav.set.custom_login.as_mut().map(|c| &mut c.client_secret));
+    let show = c.client_secret.is_revealed();
     let mut creds = col().w_full().padding(18.0).gap(10.0).radius(12.0).fill(white(0.04)).border(1.0, white(0.07)).opacity(if import { 0.6 } else { 1.0 })
         .child(row().gap(8.0).items_center().child(crate::glyph::glyph(G::Lock, 15.0, theme::accent())).child(text("API Credentials").font(t(14.0, 600.0)).color(white(0.92))).child(spacer())
             .child(if import { small("Extracted from pasted data", 0.45) } else { el() }))
         .child(row().w_full().child(small("Client ID *", 0.6)).child(spacer()).child(small("Required", 0.4)))
         .child(boxed(input(&c.client_id, "login-client-id", "Client ID", if import { "Auto-extracted from cURL" } else { "Your TIDAL app Client ID" }, field_of!(client_id))))
         .child(row().w_full().child(small("Client Secret", 0.6)).child(spacer()).child(small("Optional — enables Hi-Res", 0.4)))
-        .child(boxed(secret_input).child(theme::focusable(row().key("login-show-secret").role("button").label(if show { "Hide secret" } else { "Show secret" })).h(24.0).px(6.0).radius(6.0).items_center().cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
+        .child(boxed(secret_field).child(theme::focusable(row().key("login-show-secret").role("button").label(if show { "Hide secret" } else { "Show secret" })).h(24.0).px(6.0).radius(6.0).items_center().cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App| {
                 if let Some(c) = &mut s.nav.set.custom_login {
-                    c.show_secret = !show;
+                    c.client_secret.toggle_visibility();
                 }
             })
             .child(text(if show { "Hide" } else { "Show" }).font(t(11.0, 600.0)).color(white(0.55)).a11y_hidden())));
@@ -164,27 +192,32 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
     v = v.child(creds);
     // The three methods.
     let method = c.method;
-    let tab = |key: &str, label: &str, m: Method| {
-        let on = method == m;
-        theme::focusable(row().key(key.to_string()).role("button").label(label)).focus_selected(on).grow(1.0).h(40.0).justify_center().items_center()
-            .fill(if on { theme::accent().alpha(0.08) } else { white(0.0) }).hover(white(0.05)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut App| {
-                if let Some(c) = &mut s.nav.set.custom_login {
-                    c.method = m;
-                    c.import_error = None;
-                    c.dismissed = true;
-                }
-            })
-            .child(text(label.to_string()).font(t(12.0, 600.0)).color(if on { theme::accent() } else { white(0.55) }).a11y_hidden())
-    };
-    let tabs = row().w_full().focus_group().child(tab("lc-device", "Device Code", Method::Device)).child(tab("lc-pkce", "PKCE", Method::Pkce)).child(tab("lc-import", "Token Import", Method::Import));
+    let kit = theme::current_kit();
+    let method_idx = match method { Method::Device => 0, Method::Pkce => 1, Method::Import => 2 };
+    let tabs = SegmentedControl::new(&["Device Code", "PKCE", "Token Import"], Some(method_idx))
+        .key("login-custom-tabs")
+        .segment_key(0, "lc-device")
+        .segment_key(1, "lc-pkce")
+        .segment_key(2, "lc-import")
+        .label("Authentication method")
+        .as_tabs()
+        .width(None)
+        .on_pick(|s: &mut App, idx, _| {
+            if let Some(c) = &mut s.nav.set.custom_login {
+                c.method = match idx { 0 => Method::Device, 1 => Method::Pkce, _ => Method::Import };
+                c.import_error = None;
+                c.dismissed = true;
+            }
+        })
+        .build(&kit);
     let body = match method {
         Method::Device => col().w_full().gap(10.0)
             .child(small("Get a code, visit link.tidal.com, and enter it to log in. No redirect URLs needed.", 0.55))
             .child(text("Requires a native app Client ID (Android/desktop). Web player client IDs do not support this flow — use Token Import instead.").font(t(11.0, 500.0)).color(warn()).wrap())
             .child(primary("lc-device-go", "Get Login Code", !id.is_empty()).on_press(|s: &mut App| {
                 let Some(c) = &mut s.nav.set.custom_login else { return };
-                let (id, secret) = (c.client_id.text.trim().to_string(), c.client_secret.text.trim().to_string());
+                let id = c.client_id.text.trim().to_string();
+                let secret = c.client_secret.expose_secret(|s| s.trim().to_string());
                 c.dismissed = false;
                 if id.is_empty() {
                     crate::interact::toast("Client ID is required.".into(), crate::interact::Kind::Error);
@@ -197,7 +230,8 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
             .child(text("Requires both Client ID and Client Secret from a native app (Android redirect URI). Web player credentials will not work.").font(t(11.0, 500.0)).color(warn()).wrap())
             .child(primary("lc-pkce-go", "Login with TIDAL", !id.is_empty() && has_secret).on_press(|s: &mut App| {
                 let Some(c) = &mut s.nav.set.custom_login else { return };
-                let (id, secret) = (c.client_id.text.trim().to_string(), c.client_secret.text.trim().to_string());
+                let id = c.client_id.text.trim().to_string();
+                let secret = c.client_secret.expose_secret(|s| s.trim().to_string());
                 c.dismissed = false;
                 if id.is_empty() || secret.is_empty() {
                     let msg = if id.is_empty() { "Client ID is required." } else { "Client Secret is required for PKCE." };
@@ -209,36 +243,49 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
             })),
         Method::Import => {
             // React masks a field once a paste passes 200 characters (it holds tokens), with an
-            // eye to show it again. (A field that starts masked needs its own key in Rune.)
-            let area = |edit: &TextEdit, key: &str, label: &str, placeholder: &str, get: fn(&mut App) -> &mut TextEdit, mask: fn(&mut Custom) -> &mut Option<bool>, explicit: Option<bool>| {
-                let masked = mask_shown(explicit, &edit.text);
-                let field = text_input(edit, t(11.0, 500.0).lh(15.0)).key(if masked { format!("{key}-masked") } else { key.to_string() }).label(label).w_full().min_h(40.0).max_h(90.0).color(white(0.9)).caret(white(0.95), white(0.25))
-                    .placeholder(placeholder, white(0.35)).on_edit(get).on_input_change(|s: &mut App, _| {
+            // eye to show it again.
+            let area = |edit: &SecretInput, key: &str, label: &str, placeholder: &str, get: fn(&mut Custom) -> (&mut SecretInput, Option<bool>), get_edit: fn(&mut App) -> Option<&mut SecretInput>, mask: fn(&mut Custom) -> &mut Option<bool>| {
+                let masked = !edit.is_empty() && !edit.is_revealed();
+                let field = secret_input(edit, t(11.0, 500.0).lh(15.0))
+                    .key(key.to_string())
+                    .label(label)
+                    .w_full()
+                    .min_h(40.0)
+                    .max_h(90.0)
+                    .color(white(0.9))
+                    .caret(white(0.95), white(0.25))
+                    .placeholder(placeholder, white(0.35))
+                    .on_secret_edit_opt(get_edit)
+                    .on_input_change(move |s: &mut App, _| {
                         if let Some(c) = &mut s.nav.set.custom_login {
                             c.import_error = None;
+                            let (field, explicit) = get(c);
+                            sync_token_mask(field, explicit);
                         }
                     });
-                let field = if masked { field.secure() } else { field };
                 let mut r = row().w_full().padding(8.0).gap(6.0).radius(8.0).fill(white(0.06)).border(1.0, white(0.08)).child(field);
-                if !edit.text.is_empty() {
+                if !edit.is_empty() {
                     r = r.child(theme::focusable(row().key(format!("{key}-eye")).role("button").label(if masked { "Show" } else { "Hide" })).h(22.0).px(6.0).radius(6.0).items_center().self_start().cursor(rune::Cursor::Pointer)
                         .on_press(move |s: &mut App| {
                             if let Some(c) = &mut s.nav.set.custom_login {
-                                *mask(c) = Some(!masked);
+                                let next_masked = !masked;
+                                *mask(c) = Some(next_masked);
+                                let (field, explicit) = get(c);
+                                sync_token_mask(field, explicit);
                             }
                         })
                         .child(text(if masked { "Show" } else { "Hide" }).font(t(10.5, 600.0)).color(white(0.5)).a11y_hidden()));
                 }
                 r
             };
-            let can = !c.curl.text.trim().is_empty() || !c.response.text.trim().is_empty();
+            let can = c.curl.expose_secret(|s| !s.trim().is_empty()) || c.response.expose_secret(|s| !s.trim().is_empty());
             let mut b = col().w_full().gap(10.0)
                 .child(small("For web player client IDs or any client that doesn't support Device Code. Paste the cURL and response from your browser's Network tab.", 0.55))
-                .child(row().w_full().items_center().child(small("cURL Command", 0.65)).child(spacer()).child(paste("lc-curl-paste", field_of!(curl))))
-                .child(area(&c.curl, "lc-curl", "cURL Command", "Right-click token request → Copy as cURL", field_of!(curl), |c: &mut Custom| &mut c.curl_masked, c.curl_masked))
+                .child(row().w_full().items_center().child(small("cURL Command", 0.65)).child(spacer()).child(paste("lc-curl-paste", |c| (&mut c.curl, c.curl_masked))))
+                .child(area(&c.curl, "lc-curl", "cURL Command", "Right-click token request → Copy as cURL", |c| (&mut c.curl, c.curl_masked), |s| s.nav.set.custom_login.as_mut().map(|c| &mut c.curl), |c| &mut c.curl_masked))
                 .child(small("Provides Client ID.", 0.4))
-                .child(row().w_full().items_center().child(small("Response Body", 0.65)).child(spacer()).child(paste("lc-response-paste", field_of!(response))))
-                .child(area(&c.response, "lc-response", "Response Body", "Same request → Response tab → copy JSON", field_of!(response), |c: &mut Custom| &mut c.response_masked, c.response_masked))
+                .child(row().w_full().items_center().child(small("Response Body", 0.65)).child(spacer()).child(paste("lc-response-paste", |c| (&mut c.response, c.response_masked))))
+                .child(area(&c.response, "lc-response", "Response Body", "Same request → Response tab → copy JSON", |c| (&mut c.response, c.response_masked), |s| s.nav.set.custom_login.as_mut().map(|c| &mut c.response), |c| &mut c.response_masked))
                 .child(small("Provides session tokens (access_token, refresh_token).", 0.4));
             if let Some(e) = &c.import_error {
                 b = b.child(text(e.clone()).font(t(11.5, 500.0)).color(theme::danger()).wrap());
@@ -246,7 +293,7 @@ pub fn view(s: &App, failed: Option<&str>) -> El {
             b.child(primary("lc-import-go", "Import Session", can).on_press(import_tokens))
         }
     };
-    v = v.child(col().w_full().radius(12.0).fill(white(0.04)).border(1.0, white(0.07)).clip_rounded(12.0).child(tabs).child(el().w_full().h(1.0).fill(white(0.07))).child(col().w_full().padding(18.0).child(body)));
+    v = v.child(col().w_full().radius(12.0).fill(white(0.04)).border(1.0, white(0.07)).clip_rounded(12.0).child(row().w_full().px(12.0).pt(12.0).pb(8.0).child(tabs)).child(el().w_full().h(1.0).fill(white(0.07))).child(col().w_full().padding(18.0).child(body)));
     if let Some(e) = failed.filter(|_| !c.dismissed) {
         v = v.child(col().w_full().padding(14.0).gap(8.0).radius(10.0).fill(theme::danger().alpha(0.12)).border(1.0, theme::danger().alpha(0.4))
             .child(text(e.to_string()).font(t(12.5, 500.0)).color(theme::danger()).wrap())
@@ -268,7 +315,8 @@ fn warn() -> rune::Color {
 /// React handleTokenImport: parse both pastes, then import the session they describe.
 fn import_tokens(s: &mut App) {
     let Some(c) = &mut s.nav.set.custom_login else { return };
-    let (curl, response) = (c.curl.text.trim().to_string(), c.response.text.trim().to_string());
+    let curl = c.curl.expose_secret(|s| s.trim().to_string());
+    let response = c.response.expose_secret(|s| s.trim().to_string());
     if curl.is_empty() && response.is_empty() {
         return;
     }
@@ -389,20 +437,23 @@ pub fn simple(s: &App, state: &controller::Login) -> El {
     let mut c = col().w_full().gap(14.0).items_center()
         .child(text("Connect your TIDAL account").font(t(17.0, 400.0)).color(white(0.6)));
     if pkce_embedded() {
-        let mtab = |key: &str, label: &str, which: LoginMode| {
-            let on = mode == which;
-            theme::focusable(row().key(key.to_string()).role("button").label(label)).focus_selected(on).h(32.0).w(124.0).radius(16.0).items_center().justify_center()
-                .fill(if on { theme::accent() } else { white(0.0) }).hover(if on { theme::accent() } else { white(0.06) }).cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut App| {
-                    s.nav.login_mode = which;
-                    if matches!(controller::view().login, controller::Login::Failed(_)) {
-                        controller::send(Cmd::CancelLogin);
-                    }
-                })
-                .child(text(label.to_string()).font(t(13.0, 500.0)).color(if on { theme::ink() } else { white(0.6) }).a11y_hidden())
-        };
-        c = c.child(row().gap(0.0).padding(4.0).radius(20.0).fill(white(0.05)).border(1.0, white(0.08)).focus_group()
-            .child(mtab("lm-pkce", "PKCE", LoginMode::Pkce)).child(mtab("lm-code", "Login Code", LoginMode::Code)));
+        let kit = theme::current_kit();
+        let selected = match mode { LoginMode::Pkce => 0, LoginMode::Code => 1 };
+        let tabs = SegmentedControl::new(&["PKCE", "Login Code"], Some(selected))
+            .key("login-mode-tabs")
+            .segment_key(0, "lm-pkce")
+            .segment_key(1, "lm-code")
+            .label("Sign-in method")
+            .as_tabs()
+            .segment_size(124.0, 36.0)
+            .on_pick(|s: &mut App, idx, _| {
+                s.nav.login_mode = if idx == 0 { LoginMode::Pkce } else { LoginMode::Code };
+                if matches!(controller::view().login, controller::Login::Failed(_)) {
+                    controller::send(Cmd::CancelLogin);
+                }
+            })
+            .build(&kit);
+        c = c.child(tabs);
     }
     if let controller::Login::Failed(e) = state {
         let mut b = col().key("login-error").w_full().padding(14.0).gap(8.0).radius(10.0).fill(theme::danger().alpha(0.12)).border(1.0, theme::danger().alpha(0.4))
@@ -548,6 +599,19 @@ mod tests {
         assert!(!super::mask_shown(Some(false), &long));
         assert!(super::mask_shown(Some(true), "short"));
         assert!(!super::mask_shown(Some(true), ""));
+
+        let mut field = rune::SecretInput::empty().multiline().with_visibility(rune::SecretVisibility::Revealed);
+        field.replace_str("short");
+        super::sync_token_mask(&mut field, None);
+        assert!(field.is_revealed());
+        field.replace_str(&long);
+        super::sync_token_mask(&mut field, None);
+        assert!(!field.is_revealed());
+        super::sync_token_mask(&mut field, Some(false));
+        assert!(field.is_revealed());
+        field.clear();
+        super::sync_token_mask(&mut field, Some(true));
+        assert!(field.is_revealed());
     }
 
     #[test]

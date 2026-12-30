@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use rune::{El, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune_kit::Switch;
 use serde_json::{Value, json};
 use sone_core::host::Manager;
 use sone_core::AppState;
@@ -380,21 +381,29 @@ pub fn overlay(s: &App) -> Vec<El> {
         out.push(ui::dialog_frame("pl-desc-layer", "pl-desc", "Description", ("pl-desc-x", "Close dialog"), 700.0, None, Some(head), body, |s: &mut App| s.nav.coll.description = None));
     }
     if let Some(e) = &s.nav.coll.edit {
+        let kit = theme::current_kit();
         let can = !e.title.text.trim().is_empty();
+        let public_switch = Switch::new(e.public)
+            .key("ep-public")
+            .label("Make it public")
+            .hide_label()
+            .on_toggle(|s: &mut App| if let Some(e) = &mut s.nav.coll.edit { e.public = !e.public })
+            .build(&kit)
+            .described_by("ep-public-note");
         let body = col().gap(14.0)
             .child(coll::field(&e.title, "ep-title", "Title", |s| &mut s.nav.coll.edit.as_mut().expect("the field shows with its dialog").title, save_edit))
             .child(col().gap(4.0)
                 .child(row().h(88.0).px(12.0).py(10.0).radius(10.0).fill(white(0.06))
                     .child(text_input(&e.desc, t(13.0, 400.0).lh(18.0)).key("ep-desc").label("Write a description").described_by("ep-desc-count").grow(1.0).color(white(0.9))
                         .caret(white(0.95), white(0.25)).placeholder("Write a description", white(0.4))
-                        .on_edit(|s: &mut App| &mut s.nav.coll.edit.as_mut().expect("the field shows with its dialog").desc)))
+                        .max_len(500)
+                        .on_edit_opt(|s: &mut App| s.nav.coll.edit.as_mut().map(|e| &mut e.desc))))
                 .child(text(format!("{}/500 characters", e.desc.text.chars().count().min(500))).key("ep-desc-count").font(t(11.0, 400.0)).color(white(0.45))))
-            .child(theme::focusable(row().key("ep-public").role("switch").label("Make it public")).described_by("ep-public-note").checked(e.public).gap(10.0).items_center().cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut App| if let Some(e) = &mut s.nav.coll.edit { e.public = !e.public })
-                .child(col().grow(1.0).a11y_hidden()
-                    .child(text("Make it public").font(t(14.0, 600.0)).color(white(0.92)))
+            .child(row().w_full().gap(10.0).items_center()
+                .child(col().grow(1.0).min_w(0.0)
+                    .child(text("Make it public").font(t(14.0, 600.0)).color(white(0.92)).a11y_hidden())
                     .child(text("Your playlist will be visible on your Profile and accessible by anyone.").key("ep-public-note").font(t(12.0, 400.0)).color(white(0.5)).wrap()))
-                .child(ui::switch_mark(e.public)))
+                .child(public_switch))
             .child(coll::error_line(&e.error))
             .child(row().child(spacer()).child(coll::save_button("ep-save", "Save", can, e.saving, save_edit)));
         out.push(ui::dialog_frame("ep-layer", "ep-dialog", "Edit playlist", ("ep-x", "Close"), 440.0, None, Some(ui::dialog_title("Edit playlist")), body, |s: &mut App| s.nav.coll.edit = None));
